@@ -554,6 +554,56 @@ onboard_dfs_navigate (onboard_dfs_t * p_dfs, mission_t * p_mission,
     return "STARTED";
 }
 
+const char *
+onboard_dfs_set_current (onboard_dfs_t * p_dfs, mission_t * p_mission,
+                         rover_map_t * p_map, onboard_drive_t * p_drive,
+                         target_selector_t * p_selection, uint8_t node_id,
+                         uint32_t now)
+{
+    if (p_dfs->active || p_drive->active ||
+        p_mission->state == MISSION_EXPLORING)
+    {
+        return "STOP_RUN_FIRST";
+    }
+    if (p_mission->state == MISSION_FAULT)
+    {
+        return "RESET_MISSION_AND_SAFETY_FIRST";
+    }
+    if (!p_map->count)
+    {
+        return "START_NODE_NOT_SET";
+    }
+    const map_node_t * p_node = rover_map_find_id(p_map, node_id);
+    if (!node_id || !p_node)
+    {
+        return "UNKNOWN_NODE";
+    }
+    if (!p_node->visited)
+    {
+        return "NODE_NOT_CONFIRMED";
+    }
+    if (!p_drive->frame_valid)
+    {
+        return "GRID_HEADING_UNAVAILABLE";
+    }
+    if (rover_map_arrive(p_map, node_id) != MAP_OK)
+    {
+        return "MAP_UPDATE_FAILED";
+    }
+    // Drop any stale leg/target state but keep the grid-north frame.
+    bool  b_frame = p_drive->frame_valid;
+    float north   = p_drive->north_heading_deg;
+    onboard_drive_init(p_drive);
+    p_drive->frame_valid       = b_frame;
+    p_drive->north_heading_deg = north;
+    p_drive->result            = "POSITION_SET";
+    mission_clear_leg(p_mission, now);
+    target_selector_init(p_selection);
+    p_dfs->expected_id = 0;
+    p_dfs->from_node   = 0;
+    return "ACCEPTED";
+}
+
 size_t
 onboard_dfs_format_route (const onboard_dfs_t * p_dfs, char * p_out,
                           size_t capacity)

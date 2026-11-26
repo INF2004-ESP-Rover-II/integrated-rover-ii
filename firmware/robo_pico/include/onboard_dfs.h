@@ -126,6 +126,18 @@ const char * onboard_dfs_navigate (onboard_dfs_t * p_dfs, mission_t * p_mission,
                                    const onboard_dfs_inputs_t * p_inputs,
                                    uint8_t goal_id, uint32_t now);
 
+// SET_CURRENT:<id>. Re-localise a stopped rover onto an already visited
+// (green) node without clearing the map, e.g. after a failed leg or to start
+// navigation from another node. The operator asserts the rover sits on that
+// marker facing a grid direction; the existing grid-north frame is kept.
+// Returns "ACCEPTED" or a refusal reason; the map is unchanged on refusal.
+const char * onboard_dfs_set_current (onboard_dfs_t *     p_dfs,
+                                      mission_t *         p_mission,
+                                      rover_map_t *       p_map,
+                                      onboard_drive_t *   p_drive,
+                                      target_selector_t * p_selection,
+                                      uint8_t node_id, uint32_t now);
+
 // Writes the remaining planned route as "8>10>6" (empty when none).
 size_t onboard_dfs_format_route (const onboard_dfs_t * p_dfs, char * p_out,
                                  size_t capacity);
