@@ -134,6 +134,14 @@ NAV_REFUSAL_MESSAGES = {
     'GRID_HEADING_UNAVAILABLE': 'Grid north is unknown. Set the start node and map first.',
     'NAV_NO_ROUTE': 'Navigation stopped: no route left from the current node.',
     'NAV_POSITION_UNKNOWN': 'Navigation stopped: current position unknown.',
+    'EXPECTED_SET_CURRENT_ID1_TO_255': 'Enter the marker ID the rover is sitting on (1 to 255).',
+    'STOP_AND_CLEAR_SAFETY_FIRST': 'Stop the rover and clear E-STOP before setting its position.',
+    'STOP_RUN_FIRST': 'Stop DFS / navigation before setting the current node.',
+    'RESET_MISSION_AND_SAFETY_FIRST': 'Mission is in FAULT: press Reset Safety and Reset mission first.',
+    'START_NODE_NOT_SET': 'No map yet: set the start node and run DFS first.',
+    'UNKNOWN_NODE': 'That marker is not on the RoboPico map.',
+    'NODE_NOT_CONFIRMED': 'That node was only seen, not visited, so the rover cannot be placed on it.',
+    'MAP_UPDATE_FAILED': 'RoboPico could not update its map position.',
     'NAV_ARRIVAL_MISMATCH': 'Navigation stopped: arrived at an unexpected node too many times.',
 }
 
@@ -155,6 +163,8 @@ def parse_nav_reply(payload):
     if kind == 'NAV_ACK' and len(parts) >= 3 and parts[1] == 'STARTED':
         route = parts[3] if len(parts) > 3 else ''
         return NavReply(True, False, 'Navigating to %s via %s' % (parts[2], route.replace('>', ' > ') or '--'))
+    if kind == 'NAV_ACK' and len(parts) >= 3 and parts[1] == 'CURRENT_SET':
+        return NavReply(False, False, 'RoboPico now treats node %s as the current position (map kept).' % parts[2])
     if kind == 'NAV_ACK' and len(parts) >= 3 and parts[1] == 'ALREADY_THERE':
         return NavReply(False, False, 'Already at node %s; no motion needed.' % parts[2])
     if kind == 'NAV_REFUSED' and len(parts) >= 2:

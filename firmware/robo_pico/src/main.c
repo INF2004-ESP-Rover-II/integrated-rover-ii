@@ -708,19 +708,69 @@ invalid:
     return true;
 }
 
+/** @brief Parse 1..255 written as 1-3 decimal digits; 0 when invalid. */
+static unsigned
+parse_node_id (const char * p_digits)
+{
+    unsigned value  = 0;
+    size_t   length = strlen(p_digits);
+    if (length < 1u || length > 3u)
+    {
+        return 0;
+    }
+    for (size_t index = 0; index < length; ++index)
+    {
+        if (p_digits[index] < '0' || p_digits[index] > '9')
+        {
+            return 0;
+        }
+        value = value * 10u + (unsigned) (p_digits[index] - '0');
+    }
+    return value <= UINT8_MAX ? value : 0;
+}
+
+/** @brief SET_CURRENT:<id> - re-localise onto a visited node, keep the map. */
+static void
+handle_set_current_command (const char * p_digits)
+{
+    unsigned node_id = parse_node_id(p_digits);
+    char     reply[96];
+    if (!node_id)
+    {
+        mqtt_publish_status("NAV_REFUSED:EXPECTED_SET_CURRENT_ID1_TO_255");
+        return;
+    }
+    if (motor_safety_is_latched() || g_b_heading_zero_pending ||
+        (motor_motion_state() != 0 && motor_motion_state() != 1))
+    {
+        mqtt_publish_status("NAV_REFUSED:STOP_AND_CLEAR_SAFETY_FIRST");
+        return;
+    }
+    const char * p_result = onboard_dfs_set_current(
+        &g_onboard_dfs, &g_mission, &g_rover_map, &g_onboard_drive,
+        &g_target_selector, (uint8_t) node_id,
+        to_ms_since_boot(get_absolute_time()));
+    if (strcmp(p_result, "ACCEPTED") == 0)
+    {
+        stop_mission_outputs(); // Only after acceptance: never stops a run.
+        snprintf(reply, sizeof(reply), "NAV_ACK:CURRENT_SET:%u", node_id);
+    }
+    else
+    {
+        snprintf(reply, sizeof(reply), "NAV_REFUSED:%s", p_result);
+    }
+    mqtt_publish_status(reply);
+    printf("[NAV] %s\n", reply);
+    report_mission(true);
+    g_b_map_publish_requested = true;
+}
+
 /** @brief NAVIGATE_TO:<id> - drive to a confirmed node over traversed links. */
 static void
 handle_navigate_command (const char * p_digits)
 {
-    unsigned goal   = 0;
-    size_t   length = strlen(p_digits);
-    bool     b_ok   = length >= 1u && length <= 3u;
-    for (size_t index = 0; b_ok && index < length; ++index)
-    {
-        b_ok = p_digits[index] >= '0' && p_digits[index] <= '9';
-        goal = goal * 10u + (unsigned) (p_digits[index] - '0');
-    }
-    if (!b_ok || !goal || goal > UINT8_MAX)
+    unsigned goal = parse_node_id(p_digits);
+    if (!goal)
     {
         mqtt_publish_status("NAV_REFUSED:EXPECTED_NAVIGATE_TO_ID1_TO_255");
         return;
@@ -798,6 +848,11 @@ handle_mission_command (const char * p_command)
     if (strncmp(p_command, "NAVIGATE_TO:", 12) == 0)
     {
         handle_navigate_command(p_command + 12);
+        return true;
+    }
+    if (strncmp(p_command, "SET_CURRENT:", 12) == 0)
+    {
+        handle_set_current_command(p_command + 12);
         return true;
     }
     if (strcmp(p_command, "STOP_DFS") == 0)

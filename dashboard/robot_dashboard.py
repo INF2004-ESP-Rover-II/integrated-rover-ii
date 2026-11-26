@@ -176,6 +176,7 @@ class RobotGUI:
         self.dfs_feedback = tk.StringVar(value='')
         self.start_node_id = tk.StringVar(value="")
         self.nav_goal_id = tk.StringVar(value="")
+        self.current_node_id = tk.StringVar(value="")
         self.nav_status = tk.StringVar(value="Go to node: map with DFS first, then enter a visited (green) marker ID.")
         self.current_marker_text = tk.StringVar(value="--")
         self.marker_distance_text = tk.StringVar(value="--")
@@ -387,6 +388,10 @@ class RobotGUI:
                   bg='#27ae60', fg='white').pack(side='left', padx=6)
         tk.Button(nav_frame, text="Cancel", command=self.cancel_navigation,
                   bg='#c0392b', fg='white').pack(side='left', padx=6)
+        tk.Label(nav_frame, text="Rover is on node:", fg='white', bg='#34495e').pack(side='left', padx=(18, 6))
+        tk.Entry(nav_frame, textvariable=self.current_node_id, width=4).pack(side='left')
+        tk.Button(nav_frame, text="Set current node", command=self.request_set_current,
+                  bg='#8e44ad', fg='white').pack(side='left', padx=6)
         nav_status = tk.Label(nav_frame, textvariable=self.nav_status, fg='#2ecc71', bg='#34495e',
                               anchor='w', justify='left')
         nav_status.pack(side='left', padx=12, fill='x', expand=True)
@@ -853,6 +858,25 @@ class RobotGUI:
             return
         if self.send_command('NAVIGATE_TO:%d' % goal):
             self.nav_status.set('Requested node %d; waiting for RoboPico route...' % goal)
+
+    def request_set_current(self):
+        """Tell RoboPico which visited node the rover now sits on; the map is kept."""
+        try:
+            node = int(self.current_node_id.get())
+            if not 1 <= node <= 255:
+                raise ValueError("Marker ID must be 1..255")
+        except (TypeError, ValueError) as error:
+            self.nav_status.set("Cannot set current node: " + str(error))
+            return
+        if not self.connected:
+            self.nav_status.set("Connect to the broker first.")
+            return
+        if (self.active_command is not None or self.pressed_keys or
+                self.manual_turn_target is not None or self.heading_zero_pending):
+            self.nav_status.set("Stop driving and release the keys first.")
+            return
+        if self.send_command('SET_CURRENT:%d' % node):
+            self.nav_status.set('Placing rover on node %d; waiting for RoboPico...' % node)
 
     def cancel_navigation(self):
         if self.send_command('STOP_DFS'):

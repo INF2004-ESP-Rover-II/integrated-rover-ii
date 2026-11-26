@@ -273,8 +273,44 @@ static void test_stop_cancels_navigation(void)
     assert(!strcmp(navigate(3), "MISSION_NOT_IDLE")); /* Reset mission first, like DFS. */
 }
 
+static const char * set_current(uint8_t id)
+{
+    return onboard_dfs_set_current(&dfs, &mission, &map, &drive, &selection, id, now);
+}
+
+static void test_set_current_relocalises_without_clearing_map(void)
+{
+    setup_line();
+    size_t   count    = map.count;
+    uint32_t revision = map.revision;
+    /* Refusals leave the map and position untouched. */
+    assert(!strcmp(set_current(9), "UNKNOWN_NODE"));
+    assert(rover_map_add(&map, 4, 1, 0, false) == MAP_OK);
+    assert(!strcmp(set_current(4), "NODE_NOT_CONFIRMED"));
+    drive.frame_valid = false;
+    assert(!strcmp(set_current(3), "GRID_HEADING_UNAVAILABLE"));
+    drive.frame_valid = true;
+    assert(map.current_node == 1);
+    /* A failed leg leaves the position unknown; the operator re-asserts node 3. */
+    rover_map_depart(&map);
+    assert(!strcmp(navigate(1), "CURRENT_NODE_UNKNOWN"));
+    assert(!strcmp(set_current(3), "ACCEPTED"));
+    assert(map.current_node == 3 && map.count == count + 1u && map.revision > revision);
+    assert(drive.frame_valid && turns == 0 && drive_starts == 0);
+    char route[64];
+    assert(!strcmp(navigate(1), "STARTED"));
+    onboard_dfs_format_route(&dfs, route, sizeof(route));
+    assert(!strcmp(route, "3>2>1"));
+    /* Never accepted while a run owns the rover. */
+    assert(!strcmp(set_current(2), "STOP_RUN_FIRST") && map.current_node == 3);
+    mission_fault(&mission, MISSION_REASON_ESTOP, now);
+    dfs.active = false;
+    assert(!strcmp(set_current(2), "RESET_MISSION_AND_SAFETY_FIRST"));
+}
+
 int main(void)
 {
+    test_set_current_relocalises_without_clearing_map();
     test_planner_on_home_run_map();
     test_planner_prefers_fewer_turns_on_equal_hops();
     test_navigate_refusals_and_already_there();
