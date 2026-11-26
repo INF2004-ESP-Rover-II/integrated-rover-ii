@@ -621,6 +621,7 @@ begin_input_wait (onboard_drive_t * p_drive, mission_t * p_mission,
         {
             from                       = LEG_REACQUIRING;
             p_drive->backup_stopped_ms = now;
+            p_drive->backup_total_ms += now - p_drive->backup_started_ms;
         }
         if (from == LEG_CORRECTING)
         {
@@ -800,6 +801,11 @@ static bool
 begin_reverse_search (onboard_drive_t * p_drive, mission_t * p_mission,
                       uint32_t now)
 {
+    if (p_drive->backup_total_ms >= ONBOARD_DRIVE_BACKUP_MAX_MS)
+    {
+        return recovery_failure(p_drive, p_mission, "BACKUP_LIMIT_REACHED",
+                                now);
+    }
     if (motor_auto_drive_leased(-ONBOARD_DRIVE_BACKUP_PCT,
                                 ONBOARD_DRIVE_LEASE_MS) != MOTOR_OK)
     {
@@ -1015,6 +1021,7 @@ finish_backup (onboard_drive_t * p_drive, mission_t * p_mission,
 {
     motor_emergency_stop();
     mission_reference_phase(p_mission, LEG_REACQUIRING, now);
+    p_drive->backup_total_ms += now - p_drive->backup_started_ms;
     p_drive->backup_stopped_ms   = now;
     p_drive->recovery_frames     = 0;
     p_drive->verification_frames = 0;
@@ -1091,6 +1098,14 @@ recover_reference_inputs (onboard_drive_t * p_drive, mission_t * p_mission,
             note_recovery_landmark(p_drive, p_map, &mk);
             finish_backup(p_drive, p_mission, p_selection, now);
             p_context->return_value = true;
+            return true;
+        }
+        if (p_drive->backup_total_ms + (now - p_drive->backup_started_ms) >=
+            ONBOARD_DRIVE_BACKUP_MAX_MS)
+        {
+            p_drive->backup_total_ms = ONBOARD_DRIVE_BACKUP_MAX_MS;
+            p_context->return_value  = recovery_failure(
+                p_drive, p_mission, "BACKUP_LIMIT_REACHED", now);
             return true;
         }
         if (motor_auto_status() != MOTOR_AUTO_RUNNING)

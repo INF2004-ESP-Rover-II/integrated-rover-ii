@@ -24,7 +24,9 @@
 // Renewable reverse-search lease, not a total reverse duration.
 #define ONBOARD_DRIVE_REFERENCE_MISSING_MS 2000u
 #define ONBOARD_DRIVE_BACKUP_MS ONBOARD_DRIVE_LEASE_MS
-#define ONBOARD_DRIVE_BACKUP_PCT 30
+#define ONBOARD_DRIVE_BACKUP_PCT 15
+// Total reverse driving allowed per leg (no rear sensor), across restarts.
+#define ONBOARD_DRIVE_BACKUP_MAX_MS 1000u
 #define ONBOARD_DRIVE_REACQUIRE_MS 2500u
 #define ONBOARD_DRIVE_RECOVERY_WALL_MS 6000u
 #define ONBOARD_DRIVE_REFERENCE_ARRIVAL_MM 600
@@ -106,6 +108,7 @@ typedef struct
     uint32_t     reference_missing_ms;
     uint32_t     backup_started_ms;
     uint32_t     backup_stopped_ms;
+    uint32_t     backup_total_ms; // Reverse driving already used on this leg.
     bool         search_active;
     bool         search_used;
     bool         front_arrival_pending;

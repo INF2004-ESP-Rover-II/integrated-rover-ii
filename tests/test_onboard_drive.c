@@ -641,7 +641,7 @@ static void test_reverse_without_rear_data_overall_deadline_and_retry(void)
     // No rear reading is supplied anywhere in this fixture/input contract.
     start_500_mm_leg();start_backup();tick(20);
     assert(drive.active && mission.leg.phase==LEG_BACKING_UP && reverse_starts==1 && map.current_node==0);
-    for(unsigned i=0;i<20;++i) tick(100);
+    for(unsigned i=0;i<5;++i) tick(100);
     assert(drive.active && mission.leg.phase==LEG_BACKING_UP && map.current_node==0);
     drive.started_ms=now-ONBOARD_DRIVE_MAX_WALL_MS-ONBOARD_DRIVE_RECOVERY_WALL_MS;
     tick(1);
@@ -652,6 +652,35 @@ static void test_reverse_without_rear_data_overall_deadline_and_retry(void)
     lose_reference();tick(ONBOARD_DRIVE_REFERENCE_MISSING_MS);
     assert(drive.active && reverse_starts==2 && mission.leg.phase==LEG_BACKING_UP);
 
+}
+static void test_reverse_without_rear_sensor_is_capped_per_leg(void)
+{
+    // No rear sensor: reversing totals at most ONBOARD_DRIVE_BACKUP_MAX_MS per
+    // leg at ONBOARD_DRIVE_BACKUP_PCT, then the leg stops and DFS pauses.
+    start_500_mm_leg();start_backup();
+    assert(last_speed==-15);
+    uint32_t began=now;
+    while (drive.active && mission.leg.phase==LEG_BACKING_UP && now-began<5000u) tick(50);
+    assert(!drive.active && !strcmp(drive.input_reason,"BACKUP_LIMIT_REACHED"));
+    assert(now-began>=ONBOARD_DRIVE_BACKUP_MAX_MS && now-began<=ONBOARD_DRIVE_BACKUP_MAX_MS+50u);
+    assert(status==MOTOR_AUTO_STOPPED && reverse_starts==1 && map.current_node==0);
+
+    // A link drop mid-reverse cannot reset the budget.
+    start_500_mm_leg();start_backup();
+    for(unsigned i=0;i<6;++i) tick(100);
+    assert(drive.active && mission.leg.phase==LEG_BACKING_UP);
+    inputs.link_ok=false;tick(20);
+    assert(drive.input_waiting && drive.backup_total_ms>=600u);
+    inputs.link_ok=true;tick(100);
+    assert(drive.active && mission.leg.phase!=LEG_BACKING_UP && drive.backup_total_ms>=600u);
+
+    // A spent budget refuses any further reverse on the same leg.
+    start_500_mm_leg();lose_reference();
+    drive.backup_total_ms=ONBOARD_DRIVE_BACKUP_MAX_MS;
+    unsigned before=reverse_starts;
+    tick(ONBOARD_DRIVE_REFERENCE_MISSING_MS);
+    assert(!drive.active && !strcmp(drive.input_reason,"BACKUP_LIMIT_REACHED"));
+    assert(reverse_starts==before && map.current_node==0);
 }
 static void test_recovery_cannot_override_faults_cancel_or_camera_failure(void)
 {
@@ -1698,7 +1727,7 @@ static void test_live_unusable_reference_reverses_instead_of_camera_timeout(void
     assert(mission.leg.phase==LEG_BACKING_UP && reverse_starts==1 && last_speed<0);
     assert(mission.dfs_active && mission.leg.leg_id==leg && drive.started_ms==started);
     assert(map.revision==revision && !map.current_node && !drive.verification_frames);
-    for(unsigned i=0;i<10;++i) raw_frame(100,VISION_STATUS_OK,1,45,900);
+    for(unsigned i=0;i<9;++i) raw_frame(100,VISION_STATUS_OK,1,45,900); // Within the 1 s reverse cap.
     assert(drive.active && mission.leg.phase==LEG_BACKING_UP && reverse_starts==1);
     raw_bearing_frame(100,VISION_STATUS_OK,1,9,900,1200);
     assert(mission.leg.phase==LEG_REACQUIRING && status==MOTOR_AUTO_STOPPED);
@@ -2023,6 +2052,7 @@ int main(void)
     test_verification_keeps_good_samples_across_cached_frame_expiry();
     test_recovery_keeps_good_image_across_cached_frame_expiry();
     test_missing_reference_waits_two_seconds_then_continuous_reverse();
+    test_reverse_without_rear_sensor_is_capped_per_leg();
     test_reference_return_before_two_seconds_never_reverses();
     test_reverse_without_rear_data_overall_deadline_and_retry();
     test_recovery_cannot_override_faults_cancel_or_camera_failure();
