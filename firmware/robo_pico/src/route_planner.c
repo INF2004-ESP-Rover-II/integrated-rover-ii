@@ -55,6 +55,7 @@ static uint32_t g_cost_to_go[ROUTE_PLANNER_STATES];
 
 /* ---- Private prototypes ------------------------------------------------- */
 
+static bool     route_planner_link_side_usable (uint8_t exit_state);
 static uint32_t route_planner_turn_cost (uint32_t from_heading,
                                          uint32_t to_direction);
 static uint32_t route_planner_edge_slot (const rover_map_t * p_map,
@@ -211,8 +212,19 @@ route_planner_turn_cost (uint32_t from_heading, uint32_t to_direction)
 }
 
 /**
+ * One side of a link is usable when it was driven (TRAVERSED) or measured
+ * open by the ToF scan (OPEN). UNKNOWN and BLOCKED are never usable.
+ */
+static bool
+route_planner_link_side_usable (uint8_t exit_state)
+{
+    return (MAP_EXIT_TRAVERSED == exit_state) || (MAP_EXIT_OPEN == exit_state);
+}
+
+/**
  * Slot of the neighbour reached through a verified edge, or
- * ROUTE_PLANNER_NO_SLOT. Both ends must be visited and MAP_EXIT_TRAVERSED.
+ * ROUTE_PLANNER_NO_SLOT. Both nodes must be visited (arrival confirmed) and
+ * each must record its side of the link as TRAVERSED or OPEN.
  */
 static uint32_t
 route_planner_edge_slot (const rover_map_t * p_map, uint32_t slot,
@@ -227,7 +239,8 @@ route_planner_edge_slot (const rover_map_t * p_map, uint32_t slot,
     int32_t next_x = (int32_t) p_from->x + g_route_dx[direction];
     int32_t next_y = (int32_t) p_from->y + g_route_dy[direction];
 
-    if ((MAP_EXIT_TRAVERSED == p_from->exits[direction]) && p_from->visited &&
+    if (route_planner_link_side_usable(p_from->exits[direction]) &&
+        p_from->visited &&
         (next_x >= INT16_MIN) && (next_x <= INT16_MAX) &&
         (next_y >= INT16_MIN) && (next_y <= INT16_MAX))
     {
@@ -236,7 +249,8 @@ route_planner_edge_slot (const rover_map_t * p_map, uint32_t slot,
 
     if (NULL != p_to)
     {
-        if ((MAP_EXIT_TRAVERSED == p_to->exits[opposite]) && p_to->visited)
+        if (route_planner_link_side_usable(p_to->exits[opposite]) &&
+            p_to->visited)
         {
             /* p_to points into p_map->nodes, so the distance is in
              * 0 to ROVER_MAP_CAPACITY - 1 and always fits in uint32_t. */

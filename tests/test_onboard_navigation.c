@@ -71,9 +71,10 @@ static void home_run_map(void)
     link(8, MAP_NORTH, 10); link(10, MAP_EAST, 6); link(6, MAP_EAST, 11);
     link(11, MAP_SOUTH, 12); link(12, MAP_SOUTH, 2); link(2, MAP_WEST, 16);
     link(16, MAP_NORTH, 5);
-    /* Open but never driven: must not be used. */
-    assert(rover_map_set_exit(&map, 5, MAP_WEST, MAP_EXIT_OPEN) == MAP_OK);
-    assert(rover_map_set_exit(&map, 8, MAP_EAST, MAP_EXIT_OPEN) == MAP_OK);
+    /* 5-6 read open from 6 only (5 says blocked); 5-12 open from 5 only. */
+    assert(rover_map_set_exit(&map, 6, MAP_SOUTH, MAP_EXIT_OPEN) == MAP_OK);
+    assert(rover_map_set_exit(&map, 5, MAP_NORTH, MAP_EXIT_BLOCKED) == MAP_OK);
+    assert(rover_map_set_exit(&map, 5, MAP_EAST, MAP_EXIT_OPEN) == MAP_OK);
     assert(rover_map_observe(&map, 3, 0, -1) == MAP_OK);
 }
 
@@ -92,14 +93,24 @@ static void test_planner_on_home_run_map(void)
 {
     home_run_map();
     static const uint8_t back[] = {5, 16, 2, 12, 11, 6, 10, 8};
-    expect_route(5, 8, MAP_SOUTH, back, 7); /* Only traversed links, not the open 5-8 side. */
+    expect_route(5, 8, MAP_SOUTH, back, 7); /* One-sided or unknown links are never used. */
+    /* 5-8 never driven, but read open from both ends: now a valid 1-hop link. */
+    assert(rover_map_set_exit(&map, 5, MAP_WEST, MAP_EXIT_OPEN) == MAP_OK);
+    assert(rover_map_set_exit(&map, 8, MAP_EAST, MAP_EXIT_OPEN) == MAP_OK);
+    static const uint8_t direct[] = {5, 8};
+    expect_route(5, 8, MAP_WEST, direct, 1);
+    static const uint8_t via[] = {10, 8, 5};
+    expect_route(10, 5, MAP_SOUTH, via, 2);
+    /* Blocked from either end removes it again. */
+    assert(rover_map_set_exit(&map, 8, MAP_EAST, MAP_EXIT_BLOCKED) == MAP_OK);
+    expect_route(5, 8, MAP_SOUTH, back, 7);
     static const uint8_t mid[] = {12, 11, 6};
     expect_route(12, 6, MAP_NORTH, mid, 2);
     route_planner_route_t route;
     assert(route_planner_plan(&map, 5, 5, MAP_NORTH, &route) == ROUTE_PLANNER_ALREADY_THERE);
     assert(route_planner_plan(&map, 5, 3, MAP_NORTH, &route) == ROUTE_PLANNER_UNKNOWN_TARGET); /* blue */
     assert(route_planner_plan(&map, 5, 99, MAP_NORTH, &route) == ROUTE_PLANNER_UNKNOWN_TARGET);
-    /* Break 2-16: 5 is cut off from everything but 16. */
+    /* Break 2-16: 5 is cut off from everything but 16 (5-8 is blocked above). */
     assert(rover_map_set_exit(&map, 2, MAP_WEST, MAP_EXIT_BLOCKED) == MAP_OK);
     assert(route_planner_plan(&map, 5, 8, MAP_NORTH, &route) == ROUTE_PLANNER_NO_ROUTE);
 }
@@ -308,8 +319,34 @@ static void test_set_current_relocalises_without_clearing_map(void)
     assert(!strcmp(set_current(2), "RESET_MISSION_AND_SAFETY_FIRST"));
 }
 
+/* The layout from shortest-path-test-layout.png after a full DFS from 8:
+ * DFS drives 8>5>6>11>12>10 and only reads 10-8 open from both ends. */
+static void test_ring_layout_uses_loop_closing_link(void)
+{
+    rover_map_init(&map, 9);
+    assert(rover_map_start(&map, 8) == MAP_OK);
+    assert(rover_map_add(&map, 5, 0, 1, true) == MAP_OK);
+    assert(rover_map_add(&map, 6, 1, 1, true) == MAP_OK);
+    assert(rover_map_add(&map, 11, 2, 1, true) == MAP_OK);
+    assert(rover_map_add(&map, 12, 2, 0, true) == MAP_OK);
+    assert(rover_map_add(&map, 10, 1, 0, true) == MAP_OK);
+    link(8, MAP_NORTH, 5); link(5, MAP_EAST, 6); link(6, MAP_EAST, 11);
+    link(11, MAP_SOUTH, 12); link(12, MAP_WEST, 10);
+    assert(rover_map_set_exit(&map, 10, MAP_NORTH, MAP_EXIT_BLOCKED) == MAP_OK); /* board */
+    assert(rover_map_set_exit(&map, 6, MAP_SOUTH, MAP_EXIT_BLOCKED) == MAP_OK);
+    static const uint8_t long_way[] = {8, 5, 6, 11, 12, 10};
+    expect_route(8, 10, MAP_NORTH, long_way, 5);
+    assert(rover_map_set_exit(&map, 10, MAP_WEST, MAP_EXIT_OPEN) == MAP_OK);
+    assert(rover_map_set_exit(&map, 8, MAP_EAST, MAP_EXIT_OPEN) == MAP_OK);
+    static const uint8_t short_way[] = {8, 10};
+    expect_route(8, 10, MAP_NORTH, short_way, 1);
+    static const uint8_t second[] = {10, 8, 5};
+    expect_route(10, 5, MAP_WEST, second, 2);
+}
+
 int main(void)
 {
+    test_ring_layout_uses_loop_closing_link();
     test_set_current_relocalises_without_clearing_map();
     test_planner_on_home_run_map();
     test_planner_prefers_fewer_turns_on_equal_hops();

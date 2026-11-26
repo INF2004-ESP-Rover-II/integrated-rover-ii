@@ -4,10 +4,13 @@
  *        rover_map_t. The map is only read, never written.
  *
  * Rules (agreed with the Buddy 1 handover):
- *  - An edge is usable only if BOTH ends are MAP_EXIT_TRAVERSED, both nodes
- *    are visited (arrival confirmed) and the neighbour is one grid step away.
- *    MAP_EXIT_UNKNOWN, MAP_EXIT_OPEN (seen but not driven) and
- *    MAP_EXIT_BLOCKED edges and camera-only (blue) estimates are never used.
+ *  - An edge is usable only if both nodes are visited (arrival confirmed),
+ *    they are one grid step apart, and EACH node records its side of the
+ *    link as MAP_EXIT_TRAVERSED (driven) or MAP_EXIT_OPEN (ToF read open).
+ *    A link driven in DFS is usable, and so is a loop-closing link that DFS
+ *    never drove but measured open from both ends. MAP_EXIT_UNKNOWN or
+ *    MAP_EXIT_BLOCKED on either side, an unvisited node, or a camera-only
+ *    (blue) estimate is never routed through.
  *  - Cost is 1000 per hop plus 1 per 90 degrees turned. Fewest hops wins,
  *    then fewest turns, then the smallest marker-ID path (deterministic).
  *  - The search state is (node slot, heading). There is no dynamic memory
