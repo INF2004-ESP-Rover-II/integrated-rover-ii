@@ -289,6 +289,22 @@ mission_start_dfs (mission_t * p_mission, uint32_t now_ms)
     return true;
 }
 
+bool
+mission_start_navigation (mission_t * p_mission, uint32_t now_ms)
+{
+    if (p_mission->test_mode || (p_mission->state != MISSION_IDLE &&
+                                 p_mission->state != MISSION_READY &&
+                                 p_mission->state != MISSION_COMPLETE))
+    {
+        return false;
+    }
+    mission_clear_leg(p_mission, now_ms);
+    p_mission->dfs_active = true;
+    transition(p_mission, MISSION_EXPLORING, MISSION_REASON_START_NAVIGATION,
+               false, now_ms);
+    return true;
+}
+
 static bool
 finish_mapping (mission_t * p_mission, mission_reason_t reason, uint32_t now_ms)
 {
@@ -313,6 +329,12 @@ bool
 mission_finish_node_limit (mission_t * p_mission, uint32_t now_ms)
 {
     return finish_mapping(p_mission, MISSION_REASON_NODE_LIMIT_REACHED, now_ms);
+}
+
+bool
+mission_finish_navigation (mission_t * p_mission, uint32_t now_ms)
+{
+    return finish_mapping(p_mission, MISSION_REASON_NAV_ARRIVED, now_ms);
 }
 
 void
@@ -501,6 +523,10 @@ mission_reason_name (mission_reason_t reason)
         return "DFS_COMPLETE";
     case MISSION_REASON_NODE_LIMIT_REACHED:
         return "NODE_LIMIT_REACHED";
+    case MISSION_REASON_START_NAVIGATION:
+        return "START_NAVIGATION";
+    case MISSION_REASON_NAV_ARRIVED:
+        return "NAV_ARRIVED";
     default:
         return "UNKNOWN";
     }

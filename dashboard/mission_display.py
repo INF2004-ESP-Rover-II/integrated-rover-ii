@@ -123,6 +123,51 @@ def parse_dfs_reply(payload):
     return DfsReply(False, True, message)
 
 
+NAV_REFUSAL_MESSAGES = {
+    'EXPECTED_NAVIGATE_TO_ID1_TO_255': 'Enter a destination marker ID from 1 to 255.',
+    'UNKNOWN_DESTINATION': 'That marker is not on the RoboPico map.',
+    'DESTINATION_NOT_CONFIRMED': 'That marker has not been visited (only seen), so it cannot be a destination.',
+    'NO_ROUTE': 'No route: the destination is not connected to the current node by driven (traversed) links.',
+    'CURRENT_NODE_UNKNOWN': 'RoboPico does not know which node it is on. Stop at a confirmed node first.',
+    'MISSION_NOT_IDLE': 'Mission is busy or paused. Stop DFS / press Reset mission, then try again.',
+    'ALREADY_RUNNING': 'A DFS or navigation run is already active.',
+    'GRID_HEADING_UNAVAILABLE': 'Grid north is unknown. Set the start node and map first.',
+    'NAV_NO_ROUTE': 'Navigation stopped: no route left from the current node.',
+    'NAV_POSITION_UNKNOWN': 'Navigation stopped: current position unknown.',
+    'NAV_ARRIVAL_MISMATCH': 'Navigation stopped: arrived at an unexpected node too many times.',
+}
+
+
+@dataclass(frozen=True)
+class NavReply:
+    running: bool
+    error: bool
+    message: str
+
+
+def parse_nav_reply(payload):
+    """NAV_ACK:STARTED:<goal>:<a>b>c>, NAV_ACK:ALREADY_THERE:<goal>,
+    NAV_REFUSED:<reason>, NAV_EVENT:HOP_ARRIVED:<node>, NAV_EVENT:ARRIVED|STOPPED:<detail>."""
+    if not isinstance(payload, str):
+        raise ValueError('Expected navigation reply')
+    parts = payload.split(':')
+    kind = parts[0]
+    if kind == 'NAV_ACK' and len(parts) >= 3 and parts[1] == 'STARTED':
+        route = parts[3] if len(parts) > 3 else ''
+        return NavReply(True, False, 'Navigating to %s via %s' % (parts[2], route.replace('>', ' > ') or '--'))
+    if kind == 'NAV_ACK' and len(parts) >= 3 and parts[1] == 'ALREADY_THERE':
+        return NavReply(False, False, 'Already at node %s; no motion needed.' % parts[2])
+    if kind == 'NAV_REFUSED' and len(parts) >= 2:
+        return NavReply(False, True, NAV_REFUSAL_MESSAGES.get(parts[1], 'RoboPico refused navigation: ' + parts[1]))
+    if kind == 'NAV_EVENT' and len(parts) >= 3 and parts[1] == 'HOP_ARRIVED':
+        return NavReply(True, False, 'Reached node %s; continuing to the destination.' % parts[2])
+    if kind == 'NAV_EVENT' and len(parts) >= 3 and parts[1] == 'ARRIVED':
+        return NavReply(False, False, 'Destination reached and confirmed.')
+    if kind == 'NAV_EVENT' and len(parts) >= 3 and parts[1] == 'STOPPED':
+        return NavReply(False, True, NAV_REFUSAL_MESSAGES.get(parts[2], 'Navigation stopped: ' + parts[2]))
+    raise ValueError('Invalid navigation reply')
+
+
 @dataclass(frozen=True)
 class DfsTrackingReport:
     leg_id: int
@@ -241,9 +286,16 @@ class DfsStateReport:
     detail: str
     confirmed_nodes: object = None
     node_limit: int = 0
+    mode: str = 'DFS'
+    goal: int = 0
+    route: str = ''
 
     @property
     def display_text(self):
+        if self.mode == 'NAVIGATE':
+            return 'NAV to %s: %s | node: %s | route: %s | next: %s | %s' % (
+                self.goal or '--', self.stage, self.current_node or '--', self.route or '--',
+                self.expected_node or '--', self.detail)
         progress = '' if self.confirmed_nodes is None else ' | confirmed nodes: %d/%s' % (
             self.confirmed_nodes, self.node_limit or 'all')
         return ('DFS: %s | node: %s | stack depth: %d | direction: %s | expected marker: %s | %s' % (
@@ -256,7 +308,7 @@ def parse_dfs_state(payload):
     except (TypeError, ValueError) as error:
         raise ValueError('Invalid DFS state JSON') from error
     fields = tuple(DfsStateReport.__dataclass_fields__)
-    required = set(fields) - {'confirmed_nodes', 'node_limit'}
+    required = set(fields) - {'confirmed_nodes', 'node_limit', 'mode', 'goal', 'route'}
     if not isinstance(value, dict) or not required <= value.keys() or type(value['active']) is not bool:
         raise ValueError('Incomplete DFS state')
     if not isinstance(value['stage'], str) or value['stage'] not in {'IDLE','AT_NODE','TURNING','SCANNING','WAIT_TARGET','TRAVELLING','COMPLETE','STOPPED','WAITING_INPUT'}:
@@ -271,6 +323,13 @@ def parse_dfs_state(payload):
     for key in ('confirmed_nodes','node_limit'):
         if key in value and (type(value[key]) is not int or not 0<=value[key]<=64):
             raise ValueError('Invalid DFS node count')
+    if 'mode' in value and value['mode'] not in {'DFS', 'NAVIGATE'}:
+        raise ValueError('Invalid DFS mode')
+    if 'goal' in value and (type(value['goal']) is not int or not 0 <= value['goal'] <= 255):
+        raise ValueError('Invalid navigation goal')
+    if 'route' in value and (not isinstance(value['route'], str) or len(value['route']) > 260
+                             or any(c not in '0123456789>' for c in value['route'])):
+        raise ValueError('Invalid navigation route')
     return DfsStateReport(**{key:value[key] for key in fields if key in value})
 
 
