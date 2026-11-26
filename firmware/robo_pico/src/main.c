@@ -465,11 +465,20 @@ service_onboard_drive (uint32_t now)
     if (b_was_active && !g_onboard_drive.active)
     {
         char reply[96];
-        snprintf(reply, sizeof(reply), "DFS_EVENT:%s",
-                 g_onboard_dfs.active &&
-                         strcmp(g_onboard_drive.result, "ARRIVED") == 0
-                     ? "NODE_ARRIVED"
-                     : g_onboard_drive.result);
+        if (g_onboard_dfs.active && g_onboard_dfs.navigating &&
+            strcmp(g_onboard_drive.result, "ARRIVED") == 0)
+        {
+            snprintf(reply, sizeof(reply), "NAV_EVENT:HOP_ARRIVED:%u",
+                     (unsigned) g_rover_map.current_node);
+        }
+        else
+        {
+            snprintf(reply, sizeof(reply), "DFS_EVENT:%s",
+                     g_onboard_dfs.active &&
+                             strcmp(g_onboard_drive.result, "ARRIVED") == 0
+                         ? "NODE_ARRIVED"
+                         : g_onboard_drive.result);
+        }
         mqtt_publish_status(reply);
         printf("[DFS] %s\n", reply);
         g_b_map_publish_requested = true;
@@ -526,7 +535,20 @@ service_onboard_dfs (uint32_t now)
 
     onboard_dfs_tick(&g_onboard_dfs, &g_mission, &g_rover_map, &g_onboard_drive,
                      &g_target_selector, &inputs, p_camera, now);
-    if (b_was_active && !g_onboard_dfs.active)
+    if (b_was_active && !g_onboard_dfs.active && g_onboard_dfs.navigating)
+    {
+        char event[96];
+        snprintf(event, sizeof(event), "NAV_EVENT:%s:%s",
+                 strcmp(g_onboard_dfs.detail, "NAV_ARRIVED") == 0 ? "ARRIVED"
+                                                                  : "STOPPED",
+                 strcmp(g_onboard_dfs.detail, "NAV_ARRIVED") == 0
+                     ? "DESTINATION_REACHED"
+                     : g_onboard_dfs.detail);
+        mqtt_publish_status(event);
+        printf("[NAV] %s\n", event);
+        g_b_map_publish_requested = true;
+    }
+    else if (b_was_active && !g_onboard_dfs.active)
     {
         if (strcmp(g_onboard_dfs.detail, "CANCELLED") != 0)
         {
@@ -540,9 +562,9 @@ service_onboard_dfs (uint32_t now)
         }
         g_b_map_publish_requested = true;
     }
-    static char     previous[384];
-    static char     payload[384];
-    static char     packet[400];
+    static char     previous[768];
+    static char     payload[768];
+    static char     packet[800];
     static uint32_t last;
     static uint32_t last_attempt;
     if (mqtt_is_connected() &&
@@ -686,6 +708,52 @@ invalid:
     return true;
 }
 
+/** @brief NAVIGATE_TO:<id> - drive to a confirmed node over traversed links. */
+static void
+handle_navigate_command (const char * p_digits)
+{
+    unsigned goal   = 0;
+    size_t   length = strlen(p_digits);
+    bool     b_ok   = length >= 1u && length <= 3u;
+    for (size_t index = 0; b_ok && index < length; ++index)
+    {
+        b_ok = p_digits[index] >= '0' && p_digits[index] <= '9';
+        goal = goal * 10u + (unsigned) (p_digits[index] - '0');
+    }
+    if (!b_ok || !goal || goal > UINT8_MAX)
+    {
+        mqtt_publish_status("NAV_REFUSED:EXPECTED_NAVIGATE_TO_ID1_TO_255");
+        return;
+    }
+    service_target_selection(); // Validate the latest camera packet first.
+    uint32_t             now    = to_ms_since_boot(get_absolute_time());
+    onboard_dfs_inputs_t inputs = dfs_inputs(now);
+
+    const char * p_result = onboard_dfs_navigate(
+        &g_onboard_dfs, &g_mission, &g_rover_map, &g_onboard_drive,
+        &g_target_selector, &inputs, (uint8_t) goal, now);
+
+    char reply[320];
+    if (strcmp(p_result, "STARTED") == 0)
+    {
+        char route[4u * ROVER_MAP_CAPACITY + 1u];
+        onboard_dfs_format_route(&g_onboard_dfs, route, sizeof(route));
+        snprintf(reply, sizeof(reply), "NAV_ACK:STARTED:%u:%s", goal, route);
+    }
+    else if (strcmp(p_result, "ALREADY_THERE") == 0)
+    {
+        snprintf(reply, sizeof(reply), "NAV_ACK:ALREADY_THERE:%u", goal);
+    }
+    else
+    {
+        snprintf(reply, sizeof(reply), "NAV_REFUSED:%s", p_result);
+    }
+    mqtt_publish_status(reply);
+    printf("[NAV] %s\n", reply);
+    report_mission(true);
+    g_b_map_publish_requested = true;
+}
+
 static bool
 handle_mission_command (const char * p_command)
 {
@@ -725,6 +793,11 @@ handle_mission_command (const char * p_command)
         printf("[DFS] %s\n", reply);
         report_mission(true);
         g_b_map_publish_requested = true;
+        return true;
+    }
+    if (strncmp(p_command, "NAVIGATE_TO:", 12) == 0)
+    {
+        handle_navigate_command(p_command + 12);
         return true;
     }
     if (strcmp(p_command, "STOP_DFS") == 0)

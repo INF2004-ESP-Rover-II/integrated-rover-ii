@@ -5,6 +5,7 @@
 #include "onboard_dfs.h"
 #include "../../common/obstacle_threshold.h"
 #include "motor_driver.h"
+#include "route_planner.h"
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -169,9 +170,37 @@ onboard_dfs_choose (const onboard_dfs_t * p_dfs, const rover_map_t * p_map,
                                        : DFS_CHOOSE_UNRESOLVED};
 }
 
+/** @brief Accept a confirmed navigation arrival; the next node re-plans. */
+static bool
+nav_note_arrival (onboard_dfs_t * p_dfs, const rover_map_t * p_map)
+{
+    const map_node_t * p_here = rover_map_find_id(p_map, p_map->current_node);
+    if (!p_dfs->depth || !p_here || !p_here->visited)
+    {
+        return false;
+    }
+    if (p_dfs->expected_id != p_map->current_node)
+    {
+        // A different confirmed node is still a known position: re-plan from
+        // it, but only a bounded number of times.
+        if (p_dfs->nav_replans >= DFS_NAV_MAX_REPLANS)
+        {
+            return false;
+        }
+        p_dfs->nav_replans++;
+    }
+    p_dfs->stack[0] = p_map->current_node;
+    p_dfs->depth    = 1u;
+    return true;
+}
+
 bool
 onboard_dfs_note_arrival (onboard_dfs_t * p_dfs, const rover_map_t * p_map)
 {
+    if (p_dfs->navigating)
+    {
+        return nav_note_arrival(p_dfs, p_map);
+    }
     if (!p_dfs->depth || !p_map->current_node ||
         (p_dfs->expected_id && p_dfs->expected_id != p_map->current_node))
     {
@@ -345,11 +374,11 @@ begin_node (onboard_dfs_t * p_dfs, mission_t * p_mission,
     p_dfs->b_target_camera_waiting   = false;
     memset(p_dfs->scan_visible_markers, 0, sizeof(p_dfs->scan_visible_markers));
 }
-const char *
-onboard_dfs_start (onboard_dfs_t * p_dfs, mission_t * p_mission,
-                   const rover_map_t * p_map, onboard_drive_t * p_drive,
-                   target_selector_t *          p_selection,
-                   const onboard_dfs_inputs_t * p_inputs, uint32_t now)
+/** @brief Checks shared by START_DFS and NAVIGATE_TO; NULL when allowed. */
+static const char *
+start_refusal (const onboard_dfs_t * p_dfs, const mission_t * p_mission,
+               const rover_map_t * p_map, const onboard_drive_t * p_drive,
+               const onboard_dfs_inputs_t * p_inputs, uint32_t now)
 {
     if (!p_map->count)
     {
@@ -391,6 +420,21 @@ onboard_dfs_start (onboard_dfs_t * p_dfs, mission_t * p_mission,
     {
         return "GRID_HEADING_UNAVAILABLE";
     }
+    return NULL;
+}
+
+const char *
+onboard_dfs_start (onboard_dfs_t * p_dfs, mission_t * p_mission,
+                   const rover_map_t * p_map, onboard_drive_t * p_drive,
+                   target_selector_t *          p_selection,
+                   const onboard_dfs_inputs_t * p_inputs, uint32_t now)
+{
+    const char * p_refusal =
+        start_refusal(p_dfs, p_mission, p_map, p_drive, p_inputs, now);
+    if (p_refusal)
+    {
+        return p_refusal;
+    }
     if (!mission_start_dfs(p_mission, now))
     {
         return "MISSION_NOT_IDLE";
@@ -416,6 +460,127 @@ onboard_dfs_start (onboard_dfs_t * p_dfs, mission_t * p_mission,
     mark_seen(p_dfs, p_map->current_node);
     begin_node(p_dfs, p_mission, p_drive, p_selection, now);
     return "STARTED";
+}
+
+/** @brief Copy a planned route into the reported navigation state. */
+static void
+nav_store_route (onboard_dfs_t * p_dfs, const route_planner_route_t * p_route)
+{
+    p_dfs->nav_hops = p_route->hops;
+    for (unsigned index = 0; index <= (unsigned) p_route->hops; ++index)
+    {
+        p_dfs->nav_route[index] = p_route->ids[index];
+    }
+}
+
+/** @brief Map a planner result onto a dashboard refusal reason. */
+static const char *
+nav_plan_refusal (route_planner_status_t status)
+{
+    switch (status)
+    {
+    case ROUTE_PLANNER_UNKNOWN_TARGET:
+        return "UNKNOWN_DESTINATION";
+    case ROUTE_PLANNER_UNKNOWN_START:
+        return "CURRENT_NODE_UNKNOWN";
+    case ROUTE_PLANNER_NO_ROUTE:
+        return "NO_ROUTE";
+    default:
+        return "PLANNER_ERROR";
+    }
+}
+
+const char *
+onboard_dfs_navigate (onboard_dfs_t * p_dfs, mission_t * p_mission,
+                      const rover_map_t * p_map, onboard_drive_t * p_drive,
+                      target_selector_t *          p_selection,
+                      const onboard_dfs_inputs_t * p_inputs, uint8_t goal_id,
+                      uint32_t now)
+{
+    const char * p_refusal =
+        start_refusal(p_dfs, p_mission, p_map, p_drive, p_inputs, now);
+    if (p_refusal)
+    {
+        return p_refusal;
+    }
+    const map_node_t * p_goal = rover_map_find_id(p_map, goal_id);
+    if (!goal_id || !p_goal)
+    {
+        return "UNKNOWN_DESTINATION";
+    }
+    if (!p_goal->visited)
+    {
+        return "DESTINATION_NOT_CONFIRMED";
+    }
+    if (goal_id == p_map->current_node)
+    {
+        return "ALREADY_THERE"; // Finish without issuing any motor motion.
+    }
+    if (!p_drive->frame_valid)
+    {
+        return "GRID_HEADING_UNAVAILABLE";
+    }
+
+    route_planner_route_t  route;
+    route_planner_status_t status = route_planner_plan(
+        p_map, p_map->current_node, goal_id,
+        (int32_t) facing(p_drive, p_inputs->drive.heading_deg), &route);
+    if (status != ROUTE_PLANNER_OK)
+    {
+        return nav_plan_refusal(status);
+    }
+    if (!mission_start_navigation(p_mission, now))
+    {
+        return "MISSION_NOT_IDLE";
+    }
+
+    uint16_t opening = p_dfs->open_distance_mm ? p_dfs->open_distance_mm
+                                               : DFS_OPEN_DISTANCE_MM;
+    uint8_t  limit   = p_dfs->node_limit;
+
+    *p_dfs = (onboard_dfs_t) {.active           = true,
+                              .navigating       = true,
+                              .stage            = DFS_AT_NODE,
+                              .depth            = 1,
+                              .open_distance_mm = opening,
+                              .node_limit       = limit,
+                              .nav_goal         = goal_id};
+
+    p_dfs->stack[0] = p_map->current_node;
+    mark_seen(p_dfs, p_map->current_node);
+    nav_store_route(p_dfs, &route);
+    begin_node(p_dfs, p_mission, p_drive, p_selection, now);
+    p_dfs->detail = "NAV_PLANNED";
+    return "STARTED";
+}
+
+size_t
+onboard_dfs_format_route (const onboard_dfs_t * p_dfs, char * p_out,
+                          size_t capacity)
+{
+    size_t used = 0;
+    if (!p_out || !capacity)
+    {
+        return 0;
+    }
+    p_out[0] = '\0';
+    if (!p_dfs->navigating || !p_dfs->nav_route[0])
+    {
+        return 0;
+    }
+    for (unsigned index = 0; index <= (unsigned) p_dfs->nav_hops; ++index)
+    {
+        int count =
+            snprintf(p_out + used, capacity - used, "%s%u", index ? ">" : "",
+                     (unsigned) p_dfs->nav_route[index]);
+        if (count < 0 || (size_t) count >= capacity - used)
+        {
+            p_out[0] = '\0';
+            return 0;
+        }
+        used += (size_t) count;
+    }
+    return used;
 }
 
 bool
@@ -938,10 +1103,78 @@ onboard_dfs_tick_inputs (onboard_dfs_t * p_dfs, mission_t * p_mission,
     return false;
 }
 
+/** @brief At a confirmed node: finish, or re-plan and aim at the next hop. */
+static void
+nav_at_node (onboard_dfs_t * p_dfs, mission_t * p_mission,
+             const rover_map_t * p_map, onboard_drive_t * p_drive,
+             target_selector_t *          p_selection,
+             const onboard_dfs_inputs_t * p_inputs, uint32_t now)
+{
+    map_direction_t heading = facing(p_drive, p_inputs->drive.heading_deg);
+    route_planner_route_t  route;
+    route_planner_status_t status = route_planner_plan(
+        p_map, p_map->current_node, p_dfs->nav_goal, (int32_t) heading, &route);
+
+    if (status == ROUTE_PLANNER_ALREADY_THERE)
+    {
+        motor_emergency_stop();
+        mission_finish_navigation(p_mission, now);
+        p_dfs->nav_route[0] = p_map->current_node;
+        p_dfs->nav_hops     = 0;
+        p_dfs->active       = false;
+        p_dfs->depth        = 0;
+        p_dfs->stage        = DFS_FINISHED;
+        p_dfs->detail       = "NAV_ARRIVED";
+        return;
+    }
+    if (status != ROUTE_PLANNER_OK)
+    {
+        const char * p_reason = status == ROUTE_PLANNER_NO_ROUTE
+                                    ? "NAV_NO_ROUTE"
+                                    : "NAV_POSITION_UNKNOWN";
+        onboard_dfs_stop(p_dfs, p_mission, p_reason, now);
+        return;
+    }
+    nav_store_route(p_dfs, &route);
+
+    const map_node_t * p_node = rover_map_find_id(p_map, p_map->current_node);
+    int16_t            x_coordinate = 0;
+    int16_t            y_coordinate = 0;
+    if (!p_node ||
+        !cell(p_node, route.headings[0], &x_coordinate, &y_coordinate))
+    {
+        onboard_dfs_stop(p_dfs, p_mission, "TARGET_CELL_OVERFLOW", now);
+        return;
+    }
+    p_dfs->direction         = (map_direction_t) route.headings[0];
+    p_dfs->backtracking      = false;
+    p_dfs->expected_id       = route.ids[1];
+    p_dfs->from_node         = p_node->marker_id;
+    p_dfs->b_target_scanning = p_dfs->b_target_scan_rotating = false;
+    p_dfs->target_scan_step                                  = 0;
+    mission_clear_leg(p_mission, now);
+    target_selector_set_route(
+        p_selection,
+        (target_route_t) {.enabled     = true,
+                          .expected_id = route.ids[1],
+                          .x           = x_coordinate,
+                          .y           = y_coordinate,
+                          .direction   = (leg_direction_t) route.headings[0]});
+    if (!aim(p_dfs, p_mission, p_drive, p_inputs, DFS_WAIT_TARGET, now))
+    {
+        onboard_dfs_stop(p_dfs, p_mission, "DFS_TURN_REFUSED", now);
+    }
+    else if (p_dfs->stage != DFS_TURNING)
+    {
+        p_dfs->detail = "NAV_SELECTING_TARGET";
+    }
+}
+
 /** @brief Execute the motion stage of onboard_dfs_tick. */
 static bool
 onboard_dfs_tick_motion (onboard_dfs_t * p_dfs, mission_t * p_mission,
                          rover_map_t * p_map, onboard_drive_t * p_drive,
+                         target_selector_t *          p_selection,
                          const onboard_dfs_inputs_t * p_inputs, uint32_t now)
 {
 
@@ -949,6 +1182,12 @@ onboard_dfs_tick_motion (onboard_dfs_t * p_dfs, mission_t * p_mission,
         p_dfs->stack[p_dfs->depth - 1u] != p_map->current_node)
     {
         onboard_dfs_stop(p_dfs, p_mission, "DFS_POSITION_UNKNOWN", now);
+        return true;
+    }
+    if (p_dfs->stage == DFS_AT_NODE && p_dfs->navigating)
+    {
+        nav_at_node(p_dfs, p_mission, p_map, p_drive, p_selection, p_inputs,
+                    now);
         return true;
     }
     if (p_dfs->stage == DFS_AT_NODE)
@@ -1139,6 +1378,7 @@ onboard_dfs_tick_tracking (onboard_dfs_t * p_dfs, mission_t * p_mission,
 
             p_dfs->detail = p_dfs->b_target_scanning
                                 ? "SEARCHING_FOR_NEXT_TARGET"
+                            : p_dfs->navigating   ? "NAV_SELECTING_TARGET"
                             : p_dfs->backtracking ? "SELECTING_PARENT_TARGET"
                                                   : "SELECTING_NEXT_TARGET";
             if (p_dfs->b_target_scanning &&
@@ -1186,8 +1426,9 @@ onboard_dfs_tick_tracking (onboard_dfs_t * p_dfs, mission_t * p_mission,
             p_dfs->b_target_scan_marker_hold = false;
             p_dfs->stage                     = DFS_TRAVELLING;
 
-            p_dfs->detail =
-                p_dfs->backtracking ? "BACKTRACKING" : "EXPLORING_EXIT";
+            p_dfs->detail = p_dfs->navigating     ? "NAV_TRAVELLING"
+                            : p_dfs->backtracking ? "BACKTRACKING"
+                                                  : "EXPLORING_EXIT";
         }
         else if (strcmp(p_result, "GRID_DIRECTION_NOT_ALIGNED") == 0)
         {
@@ -1433,8 +1674,8 @@ onboard_dfs_tick (onboard_dfs_t * p_dfs, mission_t * p_mission,
     {
         return;
     }
-    if (onboard_dfs_tick_motion(p_dfs, p_mission, p_map, p_drive, p_inputs,
-                                now))
+    if (onboard_dfs_tick_motion(p_dfs, p_mission, p_map, p_drive, p_selection,
+                                p_inputs, now))
     {
         return;
     }
@@ -1476,18 +1717,23 @@ onboard_dfs_format (const onboard_dfs_t * p_dfs, const rover_map_t * p_map,
                                    "SCANNING", "WAIT_TARGET", "TRAVELLING",
                                    "COMPLETE", "STOPPED"};
 
+    char route[4u * ROVER_MAP_CAPACITY + 1u];
+    onboard_dfs_format_route(p_dfs, route, sizeof(route));
+
     int count = snprintf(
         p_out, cap,
         "{\"active\":%s,\"stage\":\"%s\",\"current_node\":%u,\"depth\":%u,"
         "\"direction\":\"%s\",\"expected_node\":%u,\"detail\":\"%s\","
-        "\"confirmed_nodes\":%u,\"node_limit\":%u}",
+        "\"confirmed_nodes\":%u,\"node_limit\":%u,\"mode\":\"%s\","
+        "\"goal\":%u,\"route\":\"%s\"}",
         p_dfs->active ? "true" : "false",
         p_dfs->active && p_dfs->input_waiting ? "WAITING_INPUT"
                                               : names[p_dfs->stage],
         (unsigned) p_map->current_node, (unsigned) p_dfs->depth,
         travel_leg_direction_name((leg_direction_t) p_dfs->direction),
         (unsigned) p_dfs->expected_id, p_dfs->detail, confirmed_nodes(p_map),
-        (unsigned) p_dfs->node_limit);
+        (unsigned) p_dfs->node_limit, p_dfs->navigating ? "NAVIGATE" : "DFS",
+        (unsigned) p_dfs->nav_goal, route);
 
     if (count < 0 || (size_t) count >= cap)
     {

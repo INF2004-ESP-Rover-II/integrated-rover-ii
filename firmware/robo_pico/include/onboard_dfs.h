@@ -17,6 +17,9 @@
 #define DFS_TURN_RETRY_MS 3000u
 #define DFS_TURN_TIMEOUT_MS 60000u
 #define DFS_TARGET_SCAN_TURN_TIMEOUT_MS 5000u
+// Arrivals at a confirmed node other than the planned next hop that NAVIGATE_TO
+// re-plans from before it stops with NAV_ARRIVAL_MISMATCH.
+#define DFS_NAV_MAX_REPLANS 3u
 typedef enum
 {
     DFS_IDLE,
@@ -89,6 +92,13 @@ typedef struct
     bool            input_waiting;
     leg_phase_t     input_resume_phase;
     uint32_t        input_wait_started_ms;
+    // NAVIGATE_TO: route through confirmed, traversed connections only. The
+    // flag stays set after the run ends so reports can name the finished mode.
+    bool    navigating;
+    uint8_t nav_goal;
+    uint8_t nav_route[ROVER_MAP_CAPACITY]; // [0] = current node, then hops.
+    uint8_t nav_hops;
+    uint8_t nav_replans;
 } onboard_dfs_t;
 
 void onboard_dfs_init (onboard_dfs_t * p_dfs);
@@ -104,6 +114,21 @@ const char * onboard_dfs_start (onboard_dfs_t * p_dfs, mission_t * p_mission,
                                 target_selector_t *          p_selection,
                                 const onboard_dfs_inputs_t * p_inputs,
                                 uint32_t                     now);
+
+// NAVIGATE_TO:<id>. Plans the shortest route (fewest hops, then fewest turns)
+// and drives it one adjacent hop at a time with the DFS leg machinery,
+// re-planning at every confirmed node. Returns "STARTED", "ALREADY_THERE"
+// (no motion) or a refusal reason.
+const char * onboard_dfs_navigate (onboard_dfs_t * p_dfs, mission_t * p_mission,
+                                   const rover_map_t *          p_map,
+                                   onboard_drive_t *            p_drive,
+                                   target_selector_t *          p_selection,
+                                   const onboard_dfs_inputs_t * p_inputs,
+                                   uint8_t goal_id, uint32_t now);
+
+// Writes the remaining planned route as "8>10>6" (empty when none).
+size_t onboard_dfs_format_route (const onboard_dfs_t * p_dfs, char * p_out,
+                                 size_t capacity);
 
 void onboard_dfs_tick (onboard_dfs_t * p_dfs, mission_t * p_mission,
                        rover_map_t * p_map, onboard_drive_t * p_drive,

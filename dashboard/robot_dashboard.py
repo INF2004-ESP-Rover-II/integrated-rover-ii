@@ -22,7 +22,7 @@ import uuid
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'rover_mapping'))
 from tkinter import ttk
 from laptop_navigation import LaptopNavigator
-from mission_display import parse_mission_report, parse_target_selection, parse_dfs_reply, parse_dfs_tracking, parse_dfs_state, LEG_FIELDS
+from mission_display import parse_mission_report, parse_target_selection, parse_dfs_reply, parse_dfs_tracking, parse_dfs_state, parse_nav_reply, LEG_FIELDS
 from rover_camera import RoverCameraCache, QUALITY_NAMES
 from onboard_map import OnboardMapCache
 from mqtt_binary import encode_command, encode_heartbeat
@@ -175,6 +175,8 @@ class RobotGUI:
         self.dfs_status = tk.StringVar(value="Set the starting node under the rover before starting DFS")
         self.dfs_feedback = tk.StringVar(value='')
         self.start_node_id = tk.StringVar(value="")
+        self.nav_goal_id = tk.StringVar(value="")
+        self.nav_status = tk.StringVar(value="Go to node: map with DFS first, then enter a visited (green) marker ID.")
         self.current_marker_text = tk.StringVar(value="--")
         self.marker_distance_text = tk.StringVar(value="--")
         self.marker_bearing_text = tk.StringVar(value="--")
@@ -375,6 +377,20 @@ class RobotGUI:
                                 anchor='w', justify='left')
         start_status.pack(side='left', padx=12, fill='x', expand=True)
         start_status.bind('<Configure>', lambda e: e.widget.config(wraplength=max(e.width - 4, 100)))
+        nav_frame = tk.Frame(page, bg='#34495e')
+        nav_frame.pack(padx=20, pady=2, fill='x')
+        tk.Label(nav_frame, text="Go to node ID:", fg='white', bg='#34495e').pack(side='left', padx=6)
+        nav_entry = tk.Entry(nav_frame, textvariable=self.nav_goal_id, width=4)
+        nav_entry.pack(side='left')
+        nav_entry.bind('<Return>', lambda e: self.request_navigation())
+        tk.Button(nav_frame, text="Go (shortest path)", command=self.request_navigation,
+                  bg='#27ae60', fg='white').pack(side='left', padx=6)
+        tk.Button(nav_frame, text="Cancel", command=self.cancel_navigation,
+                  bg='#c0392b', fg='white').pack(side='left', padx=6)
+        nav_status = tk.Label(nav_frame, textvariable=self.nav_status, fg='#2ecc71', bg='#34495e',
+                              anchor='w', justify='left')
+        nav_status.pack(side='left', padx=12, fill='x', expand=True)
+        nav_status.bind('<Configure>', lambda e: e.widget.config(wraplength=max(e.width - 4, 100)))
         select_frame = tk.Frame(page, bg='#34495e')
         select_frame.pack(padx=20, pady=2, fill='x')
         tk.Label(select_frame, text='RoboPico selects targets. Arrival: reference about 600 mm away, or a confirmed front obstacle stop.',
@@ -818,6 +834,29 @@ class RobotGUI:
             self.pending_start_request = pending
             self.start_node_status.set('Requested node %d; waiting for RoboPico map confirmation' % marker_id)
         # No local map/current-node mutation. Only robot/map can change the view.
+
+    def request_navigation(self):
+        """Ask RoboPico to plan and drive the shortest traversed route to a node."""
+        try:
+            goal = int(self.nav_goal_id.get())
+            if not 1 <= goal <= 255:
+                raise ValueError("Marker ID must be 1..255")
+        except (TypeError, ValueError) as error:
+            self.nav_status.set("Cannot navigate: " + str(error))
+            return
+        if not self.connected or self.robot_link != "live":
+            self.nav_status.set("Cannot navigate: connect and wait for live telemetry (Robot: Connected).")
+            return
+        if (self.active_command is not None or self.pressed_keys or
+                self.manual_turn_target is not None or self.heading_zero_pending):
+            self.nav_status.set("Stop driving and release the keys before navigating.")
+            return
+        if self.send_command('NAVIGATE_TO:%d' % goal):
+            self.nav_status.set('Requested node %d; waiting for RoboPico route...' % goal)
+
+    def cancel_navigation(self):
+        if self.send_command('STOP_DFS'):
+            self.nav_status.set('Navigation cancel requested.')
 
     def reinitialise_map(self):
         if not self.connected:
@@ -1302,6 +1341,9 @@ class RobotGUI:
         elif report.state == 'COMPLETE' and report.reason == 'NODE_LIMIT_REACHED':
             self.dfs_feedback.set('Mapping complete: target node count reached; unexplored exits may remain.')
             self.dfs_feedback_label.config(fg='#2ecc71')
+        elif report.state == 'COMPLETE' and report.reason == 'NAV_ARRIVED':
+            self.dfs_feedback.set('Navigation complete: destination reached and confirmed.')
+            self.dfs_feedback_label.config(fg='#2ecc71')
         elif report.state == 'COMPLETE' and report.reason == 'TARGET_ARRIVED':
             self.dfs_feedback.set('RoboPico confirmed arrival at the locked target.')
             self.dfs_feedback_label.config(fg='#2ecc71')
@@ -1520,6 +1562,17 @@ class RobotGUI:
                 self.dfs_tracking_text.set(tracking.display_text)
                 if previous_tracking is None or previous_tracking.change_key != tracking.change_key:
                     self.log(f'[{ts}] RoboPico tracking: ' + tracking.log_text)
+                return
+            if payload.startswith(('NAV_ACK:', 'NAV_REFUSED:', 'NAV_EVENT:')):
+                try:
+                    nav = parse_nav_reply(payload)
+                except ValueError:
+                    return
+                self.auto_mode.set(nav.running)
+                self.nav_status.set(nav.message)
+                self.dfs_feedback.set(nav.message)
+                self.dfs_feedback_label.config(fg='#e74c3c' if nav.error else '#2ecc71')
+                self.log(f'[{ts}] RoboPico NAV: ' + nav.message)
                 return
             if payload.startswith(('DFS_ACK:', 'DFS_REFUSED:', 'DFS_EVENT:')):
                 try:

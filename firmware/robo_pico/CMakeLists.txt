@@ -38,6 +38,7 @@ add_executable(mecanum_robot
     src/target_selector.c
     src/onboard_drive.c
     src/onboard_dfs.c
+    src/route_planner.c          # Subsystem 4 shortest route (NAVIGATE_TO)
     src/camera_telemetry.c
     src/camera_map.c
     src/rover_map.c
