@@ -80,6 +80,7 @@ DFS_REFUSAL_MESSAGES.update({
     'REAR_BLOCKED': 'Reference recovery stopped: rear clearance must exceed 250 mm.',
     'BACKUP_MOTOR_REFUSED': 'Motion Control refused the reference-recovery reverse.',
     'BACKUP_MOTOR_STOPPED': 'The reference-recovery reverse stopped unexpectedly.',
+    'BACKUP_LIMIT_REACHED': 'Reverse search used its 1 s limit (no rear sensor) without finding a marker. Stopped; place the rover back on a node.',
     'REFERENCE_REACQUISITION_TIMEOUT': 'The locked reference did not supply enough usable images after recovery. Arrival remains unconfirmed.',
     'REFERENCE_RECOVERY_EXHAUSTED': 'The reference disappeared again after the single reverse attempt. Arrival remains unconfirmed.',
     'SEARCH_FRONT_UNAVAILABLE': 'Slow search paused: front ToF has no usable clearance reading.',
