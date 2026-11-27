@@ -339,7 +339,8 @@ main (void)
         // Evaluate every loop so old measurements expire and are omitted.
         // The snapshot is also included in UART telemetry; motor handling is
         // separate.
-        obstacle_update(&obstacles, &tof_readings, tof_online, now_ms);
+        // Live mask: sensors drop out and come back as they are recovered.
+        obstacle_update(&obstacles, &tof_readings, tof_online_mask(), now_ms);
         // tof_test_observe(&tof_test, &tof_readings);
 
         if (now_ms - last_tof_print_ms >= 100)
@@ -476,7 +477,7 @@ main (void)
                 b_imu_read_fault_reported = true;
             }
             packet.timestamp_ms = to_ms_since_boot(get_absolute_time());
-            obstacle_update(&obstacles, &tof_readings, tof_online,
+            obstacle_update(&obstacles, &tof_readings, tof_online_mask(),
                             packet.timestamp_ms);
             // tof_test_observe(&tof_test, &tof_readings);
             // memcpy(packet.tof_mm, obstacles.distance_mm,

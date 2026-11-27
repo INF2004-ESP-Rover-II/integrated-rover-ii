@@ -28,9 +28,48 @@
 #define TOF_TIMING_BUDGET_MS 50
 #define TOF_INTERMEASUREMENT_MS 60
 
+// Runtime recovery. A supply dip resets a VL53L1X to its default 0x29 address
+// and it stops answering at its assigned one, which used to last until reboot.
+// A sensor with this many consecutive I2C errors, or no completed result for
+// TOF_SILENT_MS of polling, is held in reset and brought back on its own,
+// one at a time, without blocking the main loop for more than a few ms.
+#define TOF_ERROR_STREAK_LIMIT 3u
+#define TOF_SILENT_MS 400u
+#define TOF_POLL_GAP_MS 100u    // Longer gaps (SD writes) are not silence.
+#define TOF_RESET_LOW_MS 5u     // XSHUT low time before re-enabling.
+#define TOF_BOOT_MS 5u          // Device boot is 1.2 ms maximum.
+#define TOF_FIRST_RANGE_MS 300u // First ranging cycle after configuration.
+#define TOF_RETRY_MS 1000u      // After a failed attempt (or a dead sensor).
+#define TOF_PEERS_ALIVE_MS 150u // Others must be proven at their addresses.
+#define TOF_CONFIG_FIRST_REG 0x2Du
+#define TOF_CONFIG_LENGTH 91u // 0x2D..0x87, as VL53L1X_SensorInit writes.
+#define TOF_VHV_LOOP_BOUND_TWO 0x09u
+
+// Shared with the bundled ULD (defined in VL53L1X_api.c).
+extern const uint8_t VL53L1X_DEFAULT_CONFIGURATION[];
+
+typedef enum
+{
+    TOF_RECOVERY_IDLE = 0,
+    TOF_RECOVERY_BOOTING,
+    TOF_RECOVERY_FIRST_RANGE
+} tof_recovery_stage_t;
+
 static const uint8_t g_sensor_addresses[TOF_SENSOR_COUNT] = {0x30, 0x31, 0x32};
 static uint8_t       g_sensor_xshut_pins[TOF_SENSOR_COUNT];
 static uint8_t       g_online_mask;
+
+static uint32_t             g_last_result_ms[TOF_SENSOR_COUNT];
+static uint32_t             g_reset_since_ms[TOF_SENSOR_COUNT];
+static uint32_t             g_next_attempt_ms[TOF_SENSOR_COUNT];
+static uint8_t              g_error_streak[TOF_SENSOR_COUNT];
+static uint16_t             g_recoveries[TOF_SENSOR_COUNT];
+static uint8_t              g_reset_mask; // Held low, awaiting recovery.
+static tof_recovery_stage_t g_recovery_stage;
+static int                  g_recovery_sensor;
+static uint32_t             g_recovery_since_ms;
+static uint32_t             g_last_poll_ms;
+static bool                 g_b_polled;
 
 // Rate-limit diagnostics per sensor so persistent faults do not flood USB.
 static uint32_t g_last_diagnostic_ms[TOF_SENSOR_COUNT];
@@ -139,7 +178,187 @@ tof_init (const uint8_t xshut_pins[TOF_SENSOR_COUNT])
         g_online_mask |= (uint32_t) ((uint8_t) (1u << (uint32_t) (index)));
     }
 
+    uint32_t now_ms   = to_ms_since_boot(get_absolute_time());
+    g_reset_mask      = 0;
+    g_recovery_stage  = TOF_RECOVERY_IDLE;
+    g_recovery_sensor = -1;
+    g_b_polled        = false;
+    for (int index = 0; index < TOF_SENSOR_COUNT; ++index)
+    {
+        g_last_result_ms[index]  = now_ms;
+        g_error_streak[index]    = 0;
+        g_recoveries[index]      = 0;
+        g_reset_since_ms[index]  = now_ms;
+        g_next_attempt_ms[index] = now_ms + TOF_RETRY_MS;
+        if (!(g_online_mask & (1u << (unsigned) index)))
+        {
+            // Failed at boot: its XSHUT is already low. Keep trying.
+            g_reset_mask |= (uint8_t) (1u << (unsigned) index);
+        }
+    }
     return g_online_mask;
+}
+
+uint16_t
+tof_recovery_count (tof_sensor_t sensor)
+{
+    return (unsigned) sensor < TOF_SENSOR_COUNT ? g_recoveries[sensor] : 0u;
+}
+
+/** @brief Take a sensor off the bus and queue it for recovery. */
+static void
+hold_in_reset (int sensor, uint32_t now_ms, uint32_t retry_after_ms)
+{
+    uint8_t bit = (uint8_t) (1u << (unsigned) sensor);
+    gpio_put(g_sensor_xshut_pins[sensor], 0);
+    g_online_mask &= (uint8_t) ~bit;
+    g_reset_mask |= bit;
+    g_reset_since_ms[sensor]  = now_ms;
+    g_next_attempt_ms[sensor] = now_ms + retry_after_ms;
+    g_error_streak[sensor]    = 0;
+}
+
+/** @brief A recovery attempt failed: back into reset and retry later. */
+static void
+recovery_failed (const char * p_stage, uint32_t now_ms)
+{
+    report_diagnostic(g_recovery_sensor, p_stage, -1, 0);
+    hold_in_reset(g_recovery_sensor, now_ms, TOF_RETRY_MS);
+    g_recovery_stage  = TOF_RECOVERY_IDLE;
+    g_recovery_sensor = -1;
+}
+
+/** @brief Every other powered sensor answered recently at its own address. */
+static bool
+peers_proven_alive (int sensor, uint32_t now_ms)
+{
+    for (int index = 0; index < TOF_SENSOR_COUNT; ++index)
+    {
+        // A peer with any error since its last result may have reset to 0x29.
+        if (index != sensor && (g_online_mask & (1u << (unsigned) index)) &&
+            (g_error_streak[index] != 0 ||
+             (uint32_t) (now_ms - g_last_result_ms[index]) >
+                 TOF_PEERS_ALIVE_MS))
+        {
+            return false; // It may be sitting at 0x29 too: wait.
+        }
+    }
+    return true;
+}
+
+/** @brief Detect dead sensors and advance at most one recovery per poll. */
+static void
+service_recovery (uint32_t now_ms)
+{
+    for (int index = 0; index < TOF_SENSOR_COUNT; ++index)
+    {
+        if ((g_online_mask & (1u << (unsigned) index)) &&
+            (g_error_streak[index] >= TOF_ERROR_STREAK_LIMIT ||
+             (uint32_t) (now_ms - g_last_result_ms[index]) > TOF_SILENT_MS))
+        {
+            report_diagnostic(index, "lost; resetting", 0, 0);
+            hold_in_reset(index, now_ms, TOF_RESET_LOW_MS);
+        }
+    }
+
+    if (g_recovery_stage == TOF_RECOVERY_IDLE)
+    {
+        for (int index = 0; index < TOF_SENSOR_COUNT; ++index)
+        {
+            if ((g_reset_mask & (1u << (unsigned) index)) &&
+                (int32_t) (now_ms - g_next_attempt_ms[index]) >= 0 &&
+                (uint32_t) (now_ms - g_reset_since_ms[index]) >=
+                    TOF_RESET_LOW_MS &&
+                peers_proven_alive(index, now_ms))
+            {
+                // Only this sensor can be at 0x29: the others are held low or
+                // proven alive at their own addresses.
+                gpio_put(g_sensor_xshut_pins[index], 1);
+                g_recovery_sensor   = index;
+                g_recovery_since_ms = now_ms;
+                g_recovery_stage    = TOF_RECOVERY_BOOTING;
+                return;
+            }
+        }
+        return;
+    }
+
+    int     sensor  = g_recovery_sensor;
+    uint8_t address = g_sensor_addresses[sensor];
+    if (g_recovery_stage == TOF_RECOVERY_BOOTING)
+    {
+        if ((uint32_t) (now_ms - g_recovery_since_ms) < TOF_BOOT_MS)
+        {
+            return;
+        }
+        if (!peers_proven_alive(sensor, now_ms))
+        {
+            // A peer failed while this one booted: both may be at 0x29.
+            // Never address the bus now; hold this one low and retry soon.
+            hold_in_reset(sensor, now_ms, TOF_RESET_LOW_MS);
+            g_recovery_stage  = TOF_RECOVERY_IDLE;
+            g_recovery_sensor = -1;
+            return;
+        }
+        // The vendor SensorInit waits forever for its first result; do the
+        // same writes here and wait for that result across later polls.
+        if (VL53L1X_SetI2CAddress(TOF_DEFAULT_ADDR,
+                                  (uint8_t) (address << 1u)) != 0 ||
+            VL53L1X_WriteMulti(address, TOF_CONFIG_FIRST_REG,
+                               (uint8_t *) VL53L1X_DEFAULT_CONFIGURATION,
+                               TOF_CONFIG_LENGTH) != 0 ||
+            VL53L1X_StartRanging(address) != 0)
+        {
+            recovery_failed("recovery: no answer", now_ms);
+            return;
+        }
+        g_recovery_since_ms = now_ms;
+        g_recovery_stage    = TOF_RECOVERY_FIRST_RANGE;
+        return;
+    }
+
+    uint8_t ready = 0;
+    if (VL53L1X_CheckForDataReady(address, &ready) != 0)
+    {
+        recovery_failed("recovery: lost again", now_ms);
+        return;
+    }
+    if (!ready)
+    {
+        if ((uint32_t) (now_ms - g_recovery_since_ms) > TOF_FIRST_RANGE_MS)
+        {
+            recovery_failed("recovery: no first range", now_ms);
+        }
+        return;
+    }
+    if (VL53L1X_ClearInterrupt(address) != 0 ||
+        VL53L1X_StopRanging(address) != 0 ||
+        VL53L1X_WrByte(address, VL53L1X_VHV_CONFIG__TIMEOUT_MACROP_LOOP_BOUND,
+                       TOF_VHV_LOOP_BOUND_TWO) != 0 ||
+        VL53L1X_WrByte(address, 0x0B, 0) != 0 ||
+        VL53L1X_SetDistanceMode(address, TOF_DISTANCE_MODE_LONG) != 0 ||
+        VL53L1X_SetTimingBudgetInMs(address, TOF_TIMING_BUDGET_MS) != 0 ||
+        VL53L1X_SetInterMeasurementInMs(address, TOF_INTERMEASUREMENT_MS) !=
+            0 ||
+        VL53L1X_StartRanging(address) != 0)
+    {
+        recovery_failed("recovery: configure failed", now_ms);
+        return;
+    }
+    uint8_t bit = (uint8_t) (1u << (unsigned) sensor);
+    g_online_mask |= bit;
+    g_reset_mask &= (uint8_t) ~bit;
+    g_last_result_ms[sensor] = now_ms;
+    g_error_streak[sensor]   = 0;
+    if (g_recoveries[sensor] < UINT16_MAX)
+    {
+        g_recoveries[sensor]++;
+    }
+    const char * names[TOF_SENSOR_COUNT] = {"L", "F", "R"};
+    printf("[TOF] %s recovered (#%u)\n", names[sensor],
+           (unsigned) g_recoveries[sensor]);
+    g_recovery_stage  = TOF_RECOVERY_IDLE;
+    g_recovery_sensor = -1;
 }
 
 uint8_t
@@ -157,6 +376,20 @@ tof_poll (tof_readings_t * p_readings)
     }
     memset(p_readings, 0, sizeof(*p_readings));
 
+    // A long gap between polls (an SD write) is not the sensors' silence:
+    // move every last-result time on by it, before any new result is read.
+    uint32_t poll_ms = to_ms_since_boot(get_absolute_time());
+    if (g_b_polled && (uint32_t) (poll_ms - g_last_poll_ms) > TOF_POLL_GAP_MS)
+    {
+        uint32_t gap = poll_ms - g_last_poll_ms;
+        for (int index = 0; index < TOF_SENSOR_COUNT; ++index)
+        {
+            g_last_result_ms[index] += gap;
+        }
+    }
+    g_last_poll_ms = poll_ms;
+    g_b_polled     = true;
+
     for (int index = 0; index < TOF_SENSOR_COUNT; ++index)
     {
         const uint8_t bit = (uint8_t) (1u << (uint32_t) (index));
@@ -173,6 +406,7 @@ tof_poll (tof_readings_t * p_readings)
         if (status != 0)
         {
             report_diagnostic(index, "ready-read failed", status, 0);
+            g_error_streak[index]++;
             continue;
         }
         if (!data_ready)
@@ -185,15 +419,20 @@ tof_poll (tof_readings_t * p_readings)
         if (status != 0)
         {
             report_diagnostic(index, "result-read failed", status, 0);
+            g_error_streak[index]++;
             continue;
         }
         status = VL53L1X_ClearInterrupt(g_sensor_addresses[index]);
         if (status != 0)
         {
             report_diagnostic(index, "interrupt-clear failed", status, 0);
+            g_error_streak[index]++;
             continue;
         }
 
+        // Any completed result (even a rejected range) proves it is alive.
+        g_error_streak[index]   = 0;
+        g_last_result_ms[index] = to_ms_since_boot(get_absolute_time());
         p_readings->fresh_mask |= (uint32_t) (bit);
         p_readings->timestamp_ms[index] = to_ms_since_boot(get_absolute_time());
         uint16_t code = tof_result_code(result.status, result.distance);
@@ -209,6 +448,7 @@ tof_poll (tof_readings_t * p_readings)
                              code);
         }
     }
+    service_recovery(to_ms_since_boot(get_absolute_time()));
 }
 
 uint16_t

@@ -80,6 +80,7 @@ DFS_REFUSAL_MESSAGES.update({
     'REAR_BLOCKED': 'Reference recovery stopped: rear clearance must exceed 250 mm.',
     'BACKUP_MOTOR_REFUSED': 'Motion Control refused the reference-recovery reverse.',
     'BACKUP_MOTOR_STOPPED': 'The reference-recovery reverse stopped unexpectedly.',
+    'ESTIMATED_ARRIVAL_STATE_INVALID': 'The estimated finish could not brake into arrival verification.',
     'BACKUP_LIMIT_REACHED': 'Reverse search used its 1 s limit (no rear sensor) without finding a marker. Stopped; place the rover back on a node.',
     'REFERENCE_REACQUISITION_TIMEOUT': 'The locked reference did not supply enough usable images after recovery. Arrival remains unconfirmed.',
     'REFERENCE_RECOVERY_EXHAUSTED': 'The reference disappeared again after the single reverse attempt. Arrival remains unconfirmed.',
@@ -114,6 +115,10 @@ def parse_dfs_reply(payload):
         return DfsReply(False, False, 'RoboPico confirmed arrival at the locked target.')
     if code == 'NODE_ARRIVED':
         return DfsReply(True, False, 'Node reached. RoboPico will check exits and continue DFS.')
+    if code == 'TARGET_LOST_AT_NODE':
+        return DfsReply(True, False, 'Lost the next marker while lining up on the node; looking again from the same node.')
+    if code == 'NODE_ARRIVED_ESTIMATED':
+        return DfsReply(True, False, 'Node reached by estimate (markers were out of view, so the camera did not confirm it). DFS continues.')
     if code == 'COMPLETE':
         return DfsReply(False, False, 'DFS complete: all reachable mapped exits have been resolved and explored.')
     if code == 'NODE_LIMIT_REACHED':
@@ -171,7 +176,8 @@ def parse_nav_reply(payload):
     if kind == 'NAV_REFUSED' and len(parts) >= 2:
         return NavReply(False, True, NAV_REFUSAL_MESSAGES.get(parts[1], 'RoboPico refused navigation: ' + parts[1]))
     if kind == 'NAV_EVENT' and len(parts) >= 3 and parts[1] == 'HOP_ARRIVED':
-        return NavReply(True, False, 'Reached node %s; continuing to the destination.' % parts[2])
+        how = ' (by estimate; camera did not confirm)' if len(parts) > 3 and parts[3] == 'ESTIMATED' else ''
+        return NavReply(True, False, 'Reached node %s%s; continuing to the destination.' % (parts[2], how))
     if kind == 'NAV_EVENT' and len(parts) >= 3 and parts[1] == 'ARRIVED':
         return NavReply(False, False, 'Destination reached and confirmed.')
     if kind == 'NAV_EVENT' and len(parts) >= 3 and parts[1] == 'STOPPED':
@@ -204,6 +210,10 @@ class DfsTrackingReport:
     verification_goal: int = 3
     recovery_marker_id: int = 0
     recovery_marker_mapped: bool = False
+    dr_speed_mm_s: int = 0
+    arrival_estimated: bool = False
+    learned_speed_mm_s: int = 0
+    learned_coast_mm: int = 0
 
     @property
     def change_key(self):
@@ -239,6 +249,10 @@ class DfsTrackingReport:
                 'mapped' if self.recovery_marker_mapped else 'locked marker')
         if self.source == 'REFERENCE':
             text += ' | reference arrival range: %d mm' % self.reference_arrival_mm
+        text += (' | speed: %d mm/s measured, coast %d mm' % (self.learned_speed_mm_s, self.learned_coast_mm) if self.learned_speed_mm_s
+                 else ' | speed: not calibrated (200 mm/s default)')
+        if self.source == 'ESTIMATE':
+            text = 'Markers out of view: finishing the leg on time x speed (%d mm/s) | ' % self.dr_speed_mm_s + text
         if self.phase == 'SEARCHING_REFERENCE':
             text += ' | last target range: %d mm | slow search: %.1f/20 s' % (self.last_target_range_mm, self.search_driving_ms / 1000)
         if self.input_reason != 'NONE' or self.phase == 'HOLDING':
@@ -258,7 +272,8 @@ def parse_dfs_tracking(payload):
         'camera_packet_age_ms': 0, 'camera_image_age_ms': 0, 'accepted_image_age_ms': 0,
         'recovery_frames': 0, 'driving_ms': 0, 'search_driving_ms': 0, 'last_target_range_mm': 0,
         'reference_arrival_mm': 600, 'verification_goal': 3,
-        'recovery_marker_id': 0, 'recovery_marker_mapped': False}
+        'recovery_marker_id': 0, 'recovery_marker_mapped': False,
+        'dr_speed_mm_s': 0, 'arrival_estimated': False, 'learned_speed_mm_s': 0, 'learned_coast_mm': 0}
     if not isinstance(value, dict) or not (set(fields) - optional.keys()) <= value.keys():
         raise ValueError('Incomplete tracking report')
     value = {**optional, **value}
@@ -267,7 +282,8 @@ def parse_dfs_tracking(payload):
                            ('camera_packet_age_ms', 0, 0xffffffff), ('camera_image_age_ms', 0, 0xffffffff),
                            ('accepted_image_age_ms', 0, 0xffffffff), ('driving_ms', 0, 0xffffffff),
                            ('search_driving_ms', 0, 0xffffffff), ('last_target_range_mm', 0, 65535),
-                           ('reference_arrival_mm', 1, 65535), ('verification_goal', 2, 3), ('recovery_marker_id', 0, 255)):
+                           ('reference_arrival_mm', 1, 65535), ('verification_goal', 2, 3), ('recovery_marker_id', 0, 255),
+                           ('dr_speed_mm_s', 0, 65535), ('learned_speed_mm_s', 0, 65535), ('learned_coast_mm', 0, 65535)):
         if type(value[key]) is not int or not low <= value[key] <= high:
             raise ValueError('Invalid tracking value')
     remaining = value['remaining_mm']
@@ -275,9 +291,9 @@ def parse_dfs_tracking(payload):
         raise ValueError('Invalid verification count')
     if remaining is not None and (type(remaining) is not int or not -65535 <= remaining <= 65535):
         raise ValueError('Invalid remaining distance')
-    if any(type(value[key]) is not bool for key in ('active', 'reference_model_valid', 'camera_present', 'recovery_marker_mapped')):
+    if any(type(value[key]) is not bool for key in ('active', 'reference_model_valid', 'camera_present', 'recovery_marker_mapped', 'arrival_estimated')):
         raise ValueError('Invalid tracking flag')
-    if not isinstance(value['phase'], str) or value['phase'] not in LEG_PHASES or not isinstance(value['source'], str) or value['source'] not in {'NONE', 'TARGET', 'REFERENCE', 'OBSTACLE'}:
+    if not isinstance(value['phase'], str) or value['phase'] not in LEG_PHASES or not isinstance(value['source'], str) or value['source'] not in {'NONE', 'TARGET', 'REFERENCE', 'OBSTACLE', 'ESTIMATE'}:
         raise ValueError('Invalid tracking source/phase')
     if not isinstance(value['result'], str) or not 1 <= len(value['result']) <= 64 or any(c not in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ_' for c in value['result']):
         raise ValueError('Invalid tracking result')
@@ -548,3 +564,49 @@ def parse_mission_report(value):
     if type(revision) is not int or not 0 <= revision <= 0xffffffff:
         raise ValueError("Invalid mission revision")
     return MissionReport(state, reason, test, motion, revision, parse_travel_leg(value.get('leg')))
+
+CAL_REFUSAL_MESSAGES = {
+    'STOP_DFS_FIRST': 'Speed calibration refused: stop DFS/navigation first.',
+    'STOP_FIRST': 'Speed calibration refused: stop the rover (and wait for heading zero) first.',
+    'SAFETY_LOCKED': 'Speed calibration refused/stopped: safety is latched. Press Reset Safety.',
+    'LINK_LOST': 'Speed calibration stopped: laptop link lost.',
+    'FRONT_SENSOR_UNAVAILABLE': 'Speed calibration needs a working front ToF reading.',
+    'PLACE_WALL_75_TO_100_CM_AHEAD': 'Point the rover straight at a wall 75-100 cm away (front ToF must read 750-1000 mm), then retry.',
+    'HEADING_UNAVAILABLE': 'Speed calibration refused: no fresh IMU heading.',
+    'FRONT_BLOCKED': 'Speed calibration refused: front is blocked.',
+    'MOTOR_REFUSED': 'Speed calibration refused by Motion Control.',
+    'MOTOR_STOPPED': 'Speed calibration stopped: the motors stopped (STOP, front guard or lease).',
+    'NOT_ENOUGH_DATA': 'Speed calibration failed: not enough ToF readings while driving. Retry from 90-100 cm.',
+    'SPEED_IMPLAUSIBLE': 'Speed calibration failed: measured speed outside 60-600 mm/s. Check the ToF faces a flat wall.',
+}
+
+
+@dataclass(frozen=True)
+class CalReply:
+    error: bool
+    message: str
+    speed_mm_s: int = 0
+
+
+def parse_cal_reply(payload):
+    """CAL_ACK:STARTED, CAL_ACK:SPEED:<mm/s>:<window ms>:<travel mm>, CAL_REFUSED:<reason>."""
+    if not isinstance(payload, str):
+        raise ValueError('Expected calibration reply')
+    parts = payload.split(':')
+    if parts[0] == 'CAL_ACK' and len(parts) == 2 and parts[1] == 'STARTED':
+        return CalReply(False, 'Calibrating speed: driving toward the wall...')
+    if parts[0] == 'CAL_ACK' and len(parts) in (5, 6, 7, 9) and parts[1] == 'SPEED' and all(p.isdigit() for p in parts[2:]):
+        speed, window, travel = (int(p) for p in parts[2:5])
+        coast = ', rolls %d mm after stopping' % int(parts[5]) if len(parts) >= 6 else ''
+        if len(parts) >= 7:
+            coast += ' (ToF lag %d ms removed)' % int(parts[6])
+        if len(parts) == 9:
+            used, runs = int(parts[7]), int(parts[8])
+            hint = '' if runs >= 3 else ' Run it %d more time%s for a steadier value.' % (3 - runs, '' if runs == 2 else 's')
+            return CalReply(False, 'This run: %d mm/s (%d mm in %d ms%s). Using %d mm/s, the median of the last %d run%s.%s'
+                            % (speed, travel, window, coast, used, runs, '' if runs == 1 else 's', hint), used)
+        return CalReply(False, 'Speed calibrated: %d mm/s (%d mm in %d ms%s). Used for estimated finishes until reboot.'
+                        % (speed, travel, window, coast), speed)
+    if parts[0] == 'CAL_REFUSED' and len(parts) == 2:
+        return CalReply(True, CAL_REFUSAL_MESSAGES.get(parts[1], 'Speed calibration failed: ' + parts[1]))
+    raise ValueError('Invalid calibration reply')

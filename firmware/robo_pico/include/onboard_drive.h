@@ -29,7 +29,12 @@
 #define ONBOARD_DRIVE_BACKUP_MAX_MS 1000u
 #define ONBOARD_DRIVE_REACQUIRE_MS 2500u
 #define ONBOARD_DRIVE_RECOVERY_WALL_MS 6000u
-#define ONBOARD_DRIVE_REFERENCE_ARRIVAL_MM 600
+#define ONBOARD_DRIVE_REFERENCE_ARRIVAL_MM 600 // Default when not configured.
+// Measured 27 Nov 2026 (camera 300 mm up, lens ~238 mm ahead of the rover's
+// centre): with the rover centred on a node, the next marker reads 470 mm.
+// main.c sets this as node_arrival_mm at boot.
+#define ONBOARD_DRIVE_NODE_ARRIVAL_MM 470
+#define ONBOARD_DRIVE_DR_MAX_CORRECTION_MM 150 // Camera may move a 600 mm leg.
 #define ONBOARD_DRIVE_SEARCH_PCT 15
 #define ONBOARD_DRIVE_SEARCH_MAX_MS 20000u
 #define ONBOARD_DRIVE_SEARCH_WALL_MS 30000u
@@ -38,6 +43,23 @@
 #define ONBOARD_DRIVE_ALIGNMENT_CONFIRM_FRAMES 3u
 #define ONBOARD_DRIVE_CORRECTION_MS 150u
 #define ONBOARD_DRIVE_CORRECTION_PCT 15
+// Dead-reckoned finish: when both tracking markers drop out of view, drive the
+// rest of the leg on time x speed. Speed is measured on this leg from how fast
+// the markers' ranges shrank, else the last measured speed, else the default.
+#define ONBOARD_DRIVE_CAMERA_HEIGHT_MM 300  // Lens above the floor (approx.).
+#define ONBOARD_DRIVE_MARKER_SPACING_MM 600 // Centre-to-centre node pitch.
+#define ONBOARD_DRIVE_DR_DEFAULT_SPEED_MM_S 200u
+#define ONBOARD_DRIVE_DR_MIN_SPEED_MM_S 60u
+#define ONBOARD_DRIVE_DR_MAX_SPEED_MM_S 600u
+#define ONBOARD_DRIVE_DR_MEASURE_MIN_MS 400u // Driving time for a speed fix.
+#define ONBOARD_DRIVE_DR_MEASURE_MIN_MM 50   // Progress for a speed fix.
+#define ONBOARD_DRIVE_DR_MAX_COAST_MM 200    // Ignore implausible coast values.
+#define ONBOARD_DRIVE_DR_SPEED_TRUST_PCT 25u // In-leg speed vs calibrated.
+// While finishing on time x speed, a reappearing marker only refines the
+// estimate; the rover stops to turn toward it only beyond this bearing.
+#define ONBOARD_DRIVE_DR_ALIGN_MAX_CDEG 2500
+#define ONBOARD_DRIVE_DR_CONFIRM_MS                                            \
+    1000u // Look for the reference, then commit.
 
 typedef struct
 {
@@ -145,9 +167,40 @@ typedef struct
     leg_phase_t  input_resume_phase;
     uint32_t     input_wait_started_ms;
     uint32_t     correction_started_ms;
+    bool         dr_active;           // Driving the rest of the leg on time.
+    bool         dr_arrival;          // Stopped on an estimate; confirming.
+    bool         dr_used;             // This leg has used the timed finish.
+    bool         arrival_estimated;   // Last arrival was not camera-confirmed.
+    uint16_t     dr_target_origin_mm; // Target range before departure.
+    uint16_t     dr_ref_origin_mm;    // Reference range before departure.
+    int32_t      dr_obs_progress_mm;  // Floor distance seen travelled.
+    uint32_t     dr_obs_drive_ms;     // Driving time when that was seen.
+    uint32_t     dr_obs_generation;
+    uint32_t     dr_confirm_started_ms;
+    uint16_t     dr_speed_mm_s;      // Speed used for the estimate.
+    uint16_t     learned_speed_mm_s; // Kept across legs until reboot.
+    bool         dr_disabled;        // Kept across legs; tests of old paths.
+    uint16_t node_arrival_mm; // Kept; 0 = ONBOARD_DRIVE_REFERENCE_ARRIVAL_MM.
+    uint16_t learned_coast_mm; // Kept; roll-on after the motors stop.
+    bool     speed_calibrated; // Kept; learned speed came from CAL_SPEED.
+    bool     align_lookback;   // Kept; on: lost while aligning on the node ->
+                               // turn back, then hand the leg back to DFS.
+    bool     alignment_seen_valid;
+    bool     alignment_lookback_done;
+    float    alignment_seen_motor_deg; // Motor heading the marker was seen at.
+    bool     leg_returned; // Leg ended on the node (never departed); rescan.
+    bool     dr_was_moving;    // Last tick was APPROACHING.
+    uint32_t dr_moving_since_ms; // Motion (re)started at this time.
 } onboard_drive_t;
 
 void onboard_drive_init (onboard_drive_t * p_drive);
+
+/** @brief Range a marker `cells` nodes past the target reads on arrival. */
+uint16_t onboard_drive_arrival_range_mm (const onboard_drive_t * p_drive,
+                                         uint32_t                cells);
+
+/** @brief Range limit for picking the next node: 1.75 nodes (~865 mm). */
+uint16_t onboard_drive_one_node_max_range_mm (const onboard_drive_t * p_drive);
 
 // Bounded target leg: reference at the configured 600 mm arrival range, or
 // confirmed front obstacle arrival. Empty camera views can enter a slow search.

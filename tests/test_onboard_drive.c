@@ -22,6 +22,7 @@ static motor_error_t start_result;
 static motor_auto_status_t status;
 static bool renew_ok;
 static motor_lease_t lease;
+static bool dr_on; // Enables the dead-reckoned finish in setup().
 
 motor_error_t motor_auto_drive_leased(int speed, uint16_t lease_ms)
 {
@@ -65,6 +66,7 @@ static void setup(void)
     mission_init(&mission, now); rover_map_init(&map, 123);
     assert(rover_map_start(&map, 7) == MAP_OK);
     target_selector_init(&selection); onboard_drive_init(&drive);
+    drive.dr_disabled = !dr_on; drive.learned_speed_mm_s = 0; drive.learned_coast_mm = 0; drive.speed_calibrated = false; drive.node_arrival_mm = 0; drive.align_lookback = false; // Old-path tests run without the timed finish.
     camera = (camera_observation_t){.generation = 1, .received_ms = now,
         .frame = {.seq = 250, .status = VISION_STATUS_OK, .age_ms = 100, .count = 2,
             .markers = {{.id = 2, .range_mm = 480, .bearing_cdeg = 100},
@@ -1327,8 +1329,8 @@ static void confirm_recovery_marker(uint8_t id,uint16_t range)
 static void test_reverse_ignores_unknown_and_bad_markers_then_recovers_original_reference(void)
 {
     start_500_mm_leg();start_backup();
-    for(unsigned i=0;i<10;++i) raw_frame(100,VISION_STATUS_OK,1,45,900);
-    assert(drive.active && mission.leg.phase==LEG_BACKING_UP && reverse_starts==1 && renews>=10);
+    for(unsigned i=0;i<9;++i) raw_frame(100,VISION_STATUS_OK,1,45,900); // Within the 1 s reverse cap.
+    assert(drive.active && mission.leg.phase==LEG_BACKING_UP && reverse_starts==1 && renews>=9);
     assert(!map.current_node && map.count==1 && !drive.recovery_marker_id);
     // The correct reference works even if it was never mapped.
     raw_frame(100,VISION_STATUS_OK,1,9,900);
@@ -1430,8 +1432,8 @@ static void test_alignment_reverse_recovers_locked_target_without_a_map_entry(vo
         for(unsigned i=0;i<10;++i) raw_frame(100,VISION_STATUS_OK,1,45,900);
         assert(mission.leg.phase==LEG_BACKING_UP && reverse_starts>=1 && !drive.recovery_marker_id);
         unsigned before=reverse_starts,renewals=renews;
-        for(unsigned i=0;i<10;++i) raw_frame(100,VISION_STATUS_OK,1,45,900);
-        assert(reverse_starts==before && renews>=renewals+10);
+        for(unsigned i=0;i<5;++i) raw_frame(100,VISION_STATUS_OK,1,45,900); // Stays inside the 1 s reverse cap.
+        assert(reverse_starts==before && renews>=renewals+5);
         assert(mission.dfs_active && !rover_map_find_id(&map,2) && !map.observed_count);
         confirm_recovery_marker(2,500);
         assert(drive.active && !drive.reference_recovery && mission.leg.phase==LEG_APPROACHING);
@@ -1989,6 +1991,310 @@ static void test_pending_front_pulse_is_not_hidden_by_stale_camera_wait(void)
     assert(mission.state==MISSION_EXPLORING && map.count==1);
 }
 
+
+/* ---- Dead-reckoned finish (timed finish when markers drop out) ---- */
+// Measured geometry: rover centred on a node sees the next marker at 470 mm,
+// so legs are a fixed 600 mm and the camera only corrects the start offset.
+static uint16_t range_for_floor(int floor_mm_value)
+{
+    return (uint16_t)lroundf(sqrtf((float)(floor_mm_value*floor_mm_value) + 300.0f*300.0f));
+}
+static int floor_of(int range) { return (int)sqrtf((float)(range*range) - 300.0f*300.0f); }
+static void dr_leg_from(uint16_t target_mm, uint16_t reference_mm)
+{
+    dr_on = true; setup(); dr_on = false;
+    drive.node_arrival_mm = ONBOARD_DRIVE_NODE_ARRIVAL_MM;
+    selection.range_mm = target_mm; selection.reference_range_mm = reference_mm;
+    assert(!strcmp(start(), "STARTED"));
+    assert(drive.reference_arrival_mm == 470);
+    assert(drive.dr_target_origin_mm == target_mm && drive.dr_ref_origin_mm == reference_mm);
+}
+static void dr_leg(void) { dr_leg_from(470, 1010); }
+static void markers_gone(uint32_t elapsed)
+{
+    inputs.reference_absent = true; inputs.camera_status = VISION_STATUS_NO_MARKER;
+    selection.available = selection.reference_available = false;
+    tick(elapsed);
+}
+static void test_dr_finishes_fixed_600_mm_leg_when_markers_vanish(void)
+{
+    dr_leg();
+    unsigned stops_before = stops;
+    markers_gone(20);
+    assert(drive.active && drive.dr_active && mission.leg.phase == LEG_APPROACHING);
+    assert(!strcmp(drive.result, "DEAD_RECKONING") && stops == stops_before && !reverse_starts);
+    assert(drive.dr_speed_mm_s == ONBOARD_DRIVE_DR_DEFAULT_SPEED_MM_S);
+    char json[768]; assert(onboard_drive_format(&drive, &mission, json, sizeof(json)));
+    assert(strstr(json, "\"source\":\"ESTIMATE\"") && strstr(json, "\"dr_speed_mm_s\":200"));
+    assert(strstr(json, "\"reference_arrival_mm\":470") && strstr(json, "\"learned_speed_mm_s\":0"));
+    // 600 mm at 200 mm/s: brake once <= 50 mm remain (2.75 s), past the old 3 s
+    // camera-tracked limit only if needed.
+    while (drive.dr_active && drive.driving_ms < 2700u) markers_gone(100);
+    assert(drive.dr_active && mission_motion_enabled(&mission) && renews > 10);
+    while (drive.dr_active && drive.driving_ms < 2900u) markers_gone(100);
+    assert(!drive.dr_active && drive.dr_arrival && mission.leg.phase == LEG_BRAKING);
+    assert(drive.driving_ms >= 2750u && status == MOTOR_AUTO_STOPPED && !map.current_node);
+    markers_gone(ONBOARD_DRIVE_SETTLE_MS);
+    assert(mission.leg.phase == LEG_VERIFYING && drive.active && !map.current_node);
+    markers_gone(ONBOARD_DRIVE_DR_CONFIRM_MS - 100u);
+    assert(drive.active && !strcmp(drive.result, "CONFIRMING_ESTIMATED_ARRIVAL"));
+    markers_gone(100);
+    assert(!drive.active && !strcmp(drive.result, "ARRIVED") && drive.arrival_estimated);
+    assert(map.current_node == 2 && rover_map_find_id(&map, 2)->visited && !reverse_starts);
+}
+static void test_dr_slow_rover_gets_longer_than_3_s(void)
+{
+    dr_leg();
+    drive.learned_speed_mm_s = 150; // 600 mm needs ~3.7 s
+    markers_gone(20);
+    while (drive.dr_active && drive.driving_ms < 3500u) markers_gone(100);
+    assert(drive.active && drive.dr_active);
+    while (drive.dr_active && drive.driving_ms < 4000u) markers_gone(100);
+    assert(drive.dr_arrival && drive.driving_ms >= 3660u);
+}
+static void test_dr_start_offset_correction_is_bounded(void)
+{
+    // Stopped 63 mm short last time: leg grows to 663 mm.
+    dr_leg_from(520, 1060); markers_gone(20);
+    int expected = 600 + floor_of(520) - floor_of(470);
+    assert(drive.dr_active && drive.remaining_mm >= expected - 5 && drive.remaining_mm <= expected + 5);
+    // A wild reading (>150 mm off) is ignored: plain 600 mm leg.
+    dr_leg_from(700, 1250); markers_gone(20);
+    assert(drive.dr_active && drive.remaining_mm >= 595 && drive.remaining_mm <= 605);
+}
+static void test_dr_measures_speed_from_target_and_learns_it(void)
+{
+    dr_leg();
+    int start_floor = floor_of(470);
+    for (unsigned i = 1; i <= 8; ++i) {
+        uint32_t at = 100u*i - 100u; // Image is 100 ms old at each tick.
+        selection.available = true; selection.reference_available = false;
+        inputs.reference_absent = false; inputs.camera_status = VISION_STATUS_OK;
+        selection.range_mm = range_for_floor(start_floor - (int)(300u*at/1000u));
+        tick(100);
+        assert(drive.active && !drive.dr_active);
+    }
+    markers_gone(20);
+    assert(drive.dr_active && drive.dr_speed_mm_s >= 280 && drive.dr_speed_mm_s <= 320);
+    while (drive.dr_active && drive.driving_ms < 3000u) markers_gone(50);
+    // 600 mm at 300 mm/s ~ 1.83 s.
+    assert(drive.dr_arrival && drive.driving_ms >= 1700u && drive.driving_ms <= 2000u);
+    assert(drive.learned_speed_mm_s >= 280 && drive.learned_speed_mm_s <= 320);
+    uint16_t learned = drive.learned_speed_mm_s;
+    onboard_drive_init(&drive);
+    assert(drive.learned_speed_mm_s == learned && !drive.dr_disabled && drive.node_arrival_mm == 470);
+}
+static void test_dr_hands_back_when_reference_returns(void)
+{
+    dr_leg();
+    markers_gone(20); assert(drive.dr_active);
+    for (unsigned i = 0; i < 5; ++i) markers_gone(100);
+    assert(drive.dr_active);
+    inputs.reference_absent = false; inputs.camera_status = VISION_STATUS_OK;
+    observe_reference(800, 100, 0);
+    assert(!drive.dr_active && drive.using_reference && drive.remaining_mm == 330);
+    assert(mission.leg.phase == LEG_APPROACHING && !reverse_starts);
+    markers_gone(20);
+    assert(drive.dr_active && drive.dr_obs_progress_mm > 100 && !reverse_starts);
+}
+static void test_dr_stop_prefers_post_stop_reference_check(void)
+{
+    dr_leg();
+    markers_gone(20);
+    while (drive.dr_active && drive.driving_ms < 3200u) markers_gone(100);
+    assert(drive.dr_arrival && mission.leg.phase == LEG_BRAKING);
+    markers_gone(ONBOARD_DRIVE_SETTLE_MS);
+    inputs.reference_absent = false; inputs.camera_status = VISION_STATUS_OK;
+    observe_reference(490, 100, 0);
+    observe_reference(480, 100, 0); observe_reference(470, 100, 0); observe_reference(470, 100, 0);
+    assert(!drive.active && map.current_node == 2 && !drive.arrival_estimated);
+}
+static void test_dr_front_obstacle_takes_over(void)
+{
+    dr_leg();
+    markers_gone(20); assert(drive.dr_active);
+    inputs.front_mm = 100; markers_gone(20);
+    assert(drive.active && !drive.dr_active && mission.leg.phase == LEG_OBSTACLE_VERIFYING);
+}
+static void test_dr_not_used_without_start_ranges(void)
+{
+    dr_leg();
+    drive.dr_target_origin_mm = drive.dr_ref_origin_mm = 0;
+    selection.sample_generation--; // No new pre-motion sample.
+    inputs.reference_absent = true; inputs.camera_status = VISION_STATUS_NO_MARKER;
+    selection.available = selection.reference_available = false;
+    now += 200; inputs.sensor_received_ms = now; drive.driving_ms = 500;
+    onboard_drive_tick(&drive, &mission, &map, &selection, &inputs, now);
+    assert(!drive.dr_active);
+}
+static void test_dr_cuts_motors_early_by_measured_coast(void)
+{
+    dr_leg();
+    drive.learned_speed_mm_s = 200; drive.learned_coast_mm = 80;
+    markers_gone(20);
+    // 600 mm, stop with 80 mm still to roll: (600 - 80) / 200 = 2.6 s.
+    while (drive.dr_active && drive.driving_ms < 3000u) markers_gone(50);
+    assert(drive.dr_arrival && drive.driving_ms >= 2600u && drive.driving_ms <= 2700u);
+    dr_leg(); drive.learned_speed_mm_s = 200; drive.learned_coast_mm = 900; // Implausible: ignored.
+    markers_gone(20);
+    while (drive.dr_active && drive.driving_ms < 3200u) markers_gone(50);
+    assert(drive.dr_arrival && drive.driving_ms >= 2750u);
+}
+static void test_dr_post_stop_images_do_not_inflate_speed(void)
+{
+    // Replay of 27 Nov 05:10: calibrated 337 mm/s; after the timed stop the
+    // reference was seen post-stop and verified arrival. The learned speed
+    // must stay 337 (it became 551 and the next leg fell 30-40 cm short).
+    dr_leg_from(492, 1076);
+    drive.learned_speed_mm_s = 337; drive.speed_calibrated = true; drive.learned_coast_mm = 55;
+    markers_gone(20);
+    while (drive.dr_active && drive.driving_ms < 3000u) markers_gone(50);
+    assert(drive.dr_arrival && mission.leg.phase == LEG_BRAKING);
+    int32_t progress = drive.dr_obs_progress_mm; uint32_t seen = drive.dr_obs_drive_ms;
+    markers_gone(ONBOARD_DRIVE_SETTLE_MS);
+    inputs.reference_absent = false; inputs.camera_status = VISION_STATUS_OK;
+    observe_reference(533, 100, 0); observe_reference(533, 100, 0);
+    observe_reference(533, 100, 0); observe_reference(533, 100, 0);
+    assert(!drive.active && map.current_node == 2 && !drive.arrival_estimated);
+    assert(drive.dr_obs_progress_mm == progress && drive.dr_obs_drive_ms == seen);
+    assert(drive.learned_speed_mm_s == 337 && drive.speed_calibrated);
+    onboard_drive_init(&drive);
+    assert(drive.learned_speed_mm_s == 337 && drive.speed_calibrated && drive.learned_coast_mm == 55);
+}
+static void test_dr_calibrated_speed_beats_implausible_leg_measurement(void)
+{
+    dr_leg();
+    drive.learned_speed_mm_s = 337; drive.speed_calibrated = true;
+    int start_floor = floor_of(470);
+    for (unsigned i = 1; i <= 8; ++i) { // Camera says 150 mm/s: not believable.
+        uint32_t at = 100u*i - 100u;
+        selection.available = true; selection.reference_available = false;
+        inputs.reference_absent = false; inputs.camera_status = VISION_STATUS_OK;
+        selection.range_mm = range_for_floor(start_floor - (int)(150u*at/1000u));
+        tick(100);
+    }
+    markers_gone(20);
+    assert(drive.dr_active && drive.dr_speed_mm_s == 337);
+    // Within 25%: the leg measurement refines it.
+    dr_leg(); drive.learned_speed_mm_s = 300; drive.speed_calibrated = true;
+    for (unsigned i = 1; i <= 8; ++i) {
+        uint32_t at = 100u*i - 100u;
+        selection.available = true; selection.reference_available = false;
+        inputs.reference_absent = false; inputs.camera_status = VISION_STATUS_OK;
+        selection.range_mm = range_for_floor(start_floor - (int)(330u*at/1000u));
+        tick(100);
+    }
+    markers_gone(20);
+    assert(drive.dr_active && drive.dr_speed_mm_s >= 310 && drive.dr_speed_mm_s <= 350);
+    assert(drive.learned_speed_mm_s == 300); // Never replaces the calibration.
+}
+static void test_one_node_max_range(void)
+{
+    dr_leg();
+    uint16_t limit = onboard_drive_one_node_max_range_mm(&drive);
+    assert(limit >= 855 && limit <= 875); // 1.75 nodes: floor 1.75 x 600 - 239 mm at 300 mm height
+    drive.node_arrival_mm = 0; assert(onboard_drive_one_node_max_range_mm(&drive) == 0);
+}
+static void test_configured_arrival_scales_for_mapped_markers(void)
+{
+    dr_leg();
+    // Two nodes past the target: floor 1200 - 238 = 962 mm -> ~1008 mm range.
+    drive.node_arrival_mm = ONBOARD_DRIVE_NODE_ARRIVAL_MM;
+    assert(onboard_drive_arrival_range_mm(&drive, 1u) == 470);
+    assert(onboard_drive_arrival_range_mm(&drive, 2u) >= 1000 && onboard_drive_arrival_range_mm(&drive, 2u) <= 1015);
+    drive.node_arrival_mm = 0;
+    assert(onboard_drive_arrival_range_mm(&drive, 2u) == 1200); // Old default geometry.
+}
+
+static void start_on_node_alignment(void)
+{
+    setup(); drive.align_lookback = true;
+    mission.leg.arrival_reference_node = 0; // Like the real leg: no reference.
+    selection.reference_marker = selection.reference_candidate = selection.reference_confirmations = 0;
+    selection.reference_available = false;
+    selection.bearing_cdeg = 1410; // 06:19 replay: 16 locked 14 deg off.
+    assert(!strcmp(start(), "STARTED"));
+    assert(drive.active && drive.aligning && drive.b_departure_pending);
+    assert(map.current_node == 7 && mission.leg.phase == LEG_ALIGNING);
+    inputs.heading_deg = 90; inputs.heading_offset_deg = 0;
+    raw_bearing_frame(400, VISION_STATUS_OK, 1, 2, 709, 1410);
+    for (unsigned i = 0; i < 5 && !drive.alignment_rotating; ++i)
+        raw_bearing_frame(100, VISION_STATUS_OK, 1, 2, 709, 1410);
+    assert(drive.alignment_rotating && drive.alignment_seen_valid);
+    status = MOTOR_AUTO_HEADING_REACHED; inputs.heading_deg = 95;
+}
+static void test_on_node_alignment_loss_looks_back_then_hands_leg_to_dfs(void)
+{
+    start_on_node_alignment();
+    unsigned turns = alignment_turns;
+    float seen = drive.alignment_seen_motor_deg;
+    for (unsigned i = 0; i < 25 && drive.result && strcmp(drive.result, "LOOKING_BACK_FOR_TARGET"); ++i)
+        raw_frame(100, VISION_STATUS_NO_MARKER, 0, 0, 0);
+    assert(!strcmp(drive.result, "LOOKING_BACK_FOR_TARGET") && drive.alignment_lookback_done);
+    assert(alignment_turns == turns + 1 && alignment_heading == ((int)lroundf(seen) % 360));
+    assert(!reverse_starts && drive.b_departure_pending && map.current_node == 7);
+    status = MOTOR_AUTO_HEADING_REACHED;
+    for (unsigned i = 0; i < 40 && drive.active; ++i) raw_frame(100, VISION_STATUS_NO_MARKER, 0, 0, 0);
+    assert(!drive.active && drive.leg_returned && !strcmp(drive.result, "TARGET_LOST_AT_NODE"));
+    assert(mission.state == MISSION_EXPLORING && !reverse_starts && map.current_node == 7);
+    assert(!mission.leg.configured && status != MOTOR_AUTO_RUNNING);
+}
+static void test_on_node_look_back_recovers_the_marker(void)
+{
+    start_on_node_alignment();
+    for (unsigned i = 0; i < 25 && strcmp(drive.result, "LOOKING_BACK_FOR_TARGET"); ++i)
+        raw_frame(100, VISION_STATUS_NO_MARKER, 0, 0, 0);
+    assert(!strcmp(drive.result, "LOOKING_BACK_FOR_TARGET"));
+    status = MOTOR_AUTO_HEADING_REACHED;
+    for (unsigned i = 0; i < 10; ++i) raw_bearing_frame(100, VISION_STATUS_OK, 1, 2, 709, 300);
+    // Marker back in view: lined up and set off forward, never reversed.
+    assert(drive.active && !drive.leg_returned && !reverse_starts);
+    assert(mission.leg.phase == LEG_APPROACHING && !strcmp(drive.result, "TARGET_ALIGNED") && last_speed > 0);
+}
+static void test_mid_leg_alignment_loss_still_reverses(void)
+{
+    // Unchanged: after departure the existing reverse recovery applies.
+    setup(); drive.align_lookback = true;
+    assert(!strcmp(start(), "STARTED")); selection.bearing_cdeg = 1200; tick(20);
+    assert(drive.aligning && !drive.b_departure_pending);
+    raw_frame(100, VISION_STATUS_NO_MARKER, 0, 0, 0);
+    raw_frame(ONBOARD_DRIVE_CAMERA_RECOVERY_MS, VISION_STATUS_NO_MARKER, 0, 0, 0);
+    assert(drive.active && reverse_starts == 1 && mission.leg.phase == LEG_BACKING_UP && !drive.leg_returned);
+}
+
+static void test_dr_keeps_driving_past_slightly_off_angle_marker(void)
+{
+    // 06:46 replay: on the timed finish 3 reappeared at 10.7 deg; the rover
+    // stopped to turn, lost it, reversed 1 s and the run was cancelled.
+    dr_leg_from(586, 1010);
+    markers_gone(20); assert(drive.dr_active);
+    unsigned stops_before = stops;
+    inputs.reference_absent = true; inputs.camera_status = VISION_STATUS_OK;
+    selection.available = true; selection.reference_available = false;
+    selection.range_mm = 508; selection.bearing_cdeg = 1069;
+    tick(100);
+    assert(drive.dr_active && !drive.aligning && mission.leg.phase == LEG_APPROACHING);
+    assert(stops == stops_before && mission_motion_enabled(&mission) && !reverse_starts);
+    // Far off (over 25 deg) still stops to line up.
+    selection.bearing_cdeg = 3000; tick(100);
+    assert(drive.aligning && mission.leg.phase == LEG_ALIGNING);
+}
+static void test_mid_leg_alignment_loss_continues_timed_finish(void)
+{
+    dr_leg_from(586, 1010);
+    markers_gone(20); assert(drive.dr_active);
+    inputs.reference_absent = true; inputs.camera_status = VISION_STATUS_OK;
+    selection.available = true; selection.reference_available = false;
+    selection.range_mm = 508; selection.bearing_cdeg = 3000; tick(100);
+    assert(drive.aligning && !drive.b_departure_pending);
+    markers_gone(100);
+    for (unsigned i = 0; i < 25 && drive.aligning; ++i) markers_gone(100);
+    assert(drive.active && drive.dr_active && !drive.aligning && !reverse_starts);
+    assert(mission.leg.phase == LEG_APPROACHING);
+    markers_gone(100);
+    assert(drive.dr_active && mission_motion_enabled(&mission) && !reverse_starts);
+}
+
 int main(void)
 {
     test_pending_front_pulse_is_not_hidden_by_stale_camera_wait();
@@ -2053,6 +2359,24 @@ int main(void)
     test_recovery_keeps_good_image_across_cached_frame_expiry();
     test_missing_reference_waits_two_seconds_then_continuous_reverse();
     test_reverse_without_rear_sensor_is_capped_per_leg();
+    test_dr_finishes_fixed_600_mm_leg_when_markers_vanish();
+    test_dr_slow_rover_gets_longer_than_3_s();
+    test_dr_start_offset_correction_is_bounded();
+    test_dr_measures_speed_from_target_and_learns_it();
+    test_dr_hands_back_when_reference_returns();
+    test_dr_stop_prefers_post_stop_reference_check();
+    test_dr_front_obstacle_takes_over();
+    test_dr_not_used_without_start_ranges();
+    test_configured_arrival_scales_for_mapped_markers();
+    test_dr_cuts_motors_early_by_measured_coast();
+    test_one_node_max_range();
+    test_on_node_alignment_loss_looks_back_then_hands_leg_to_dfs();
+    test_on_node_look_back_recovers_the_marker();
+    test_mid_leg_alignment_loss_still_reverses();
+    test_dr_keeps_driving_past_slightly_off_angle_marker();
+    test_mid_leg_alignment_loss_continues_timed_finish();
+    test_dr_post_stop_images_do_not_inflate_speed();
+    test_dr_calibrated_speed_beats_implausible_leg_measurement();
     test_reference_return_before_two_seconds_never_reverses();
     test_reverse_without_rear_data_overall_deadline_and_retry();
     test_recovery_cannot_override_faults_cancel_or_camera_failure();
