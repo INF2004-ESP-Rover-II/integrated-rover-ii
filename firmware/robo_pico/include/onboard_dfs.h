@@ -9,17 +9,43 @@
 #define DFS_OPEN_DISTANCE_MM 700u
 #define DFS_SETTLE_MS 300u
 #define DFS_SAMPLE_MS 800u
-#define DFS_TARGET_SCAN_DELAY_MS 5000u
-#define DFS_TARGET_SCAN_DWELL_MS 2000u
-#define DFS_TARGET_SCAN_BACKUP_MS 150u
+// First look from the node, then each -10/0/+10/0 scan pose: a sighted
+// marker stops the search and gets its own DWELL recheck, so a pose with
+// nothing in view only needs long enough for a fresh image.
+#define DFS_TARGET_SCAN_DELAY_MS 1000u
+#define DFS_TARGET_SCAN_LOOK_MS 1000u
+#define DFS_TARGET_SCAN_DWELL_MS 2000u // Recheck of a sighted, unusable marker.
+// No next marker in view at a node: reverse first (an overshoot hides it
+// below the frame; from the node centre it sits at the bottom edge), in
+// short steps with a quick look after each, before any scan turns.
+#define DFS_TARGET_SCAN_BACKUP_MS 300u
 #define DFS_TARGET_SCAN_BACKUP_PCT 15
-#define DFS_TARGET_SCAN_BACKUP_TOTAL_MS 1000u
+#define DFS_TARGET_SCAN_BACKUP_TOTAL_MS 1500u
+#define DFS_TARGET_SCAN_BACKUP_DWELL_MS 700u
 #define DFS_TURN_RETRY_MS 3000u
 #define DFS_TURN_TIMEOUT_MS 60000u
 #define DFS_TARGET_SCAN_TURN_TIMEOUT_MS 5000u
 // Arrivals at a confirmed node other than the planned next hop that NAVIGATE_TO
 // re-plans from before it stops with NAV_ARRIVAL_MISMATCH.
 #define DFS_NAV_MAX_REPLANS 3u
+// Legs that lost their marker while aligning on the node, before giving up.
+#define DFS_MAX_LEG_RETURNS 3u
+// Exploring an exit with no usable marker: give the exit up as a dead end
+// after this many full -10/0/+10/0 scan cycles, or as soon as the front ToF
+// reads it blocked (under the opening distance) on this many fresh samples
+// while facing the exit. Backtracking and NAVIGATE_TO never give up a hop.
+#define DFS_TARGET_SCAN_GIVE_UP_CYCLES 2u
+// Arrived at a node but no next marker in view: an overshoot (straight on) or
+// the swing of the turn (turned exit) leaves it too close or off-frame.
+// Reverse 1 s, look (ahead, then -10/0/+10/0), reverse 2 s, look; then the
+// normal search. Lease-renewed at 15 %. Not at the start of a run.
+#define DFS_REVERSE_LADDER_STEPS 2u
+#define DFS_REVERSE_LADDER_STEP_MS 1000u // Step k reverses (k + 1) x this.
+// NAVIGATE_TO only: the ladder found nothing on a straight-on hop (likely an
+// overshoot past the node). Turn round, drive back to the node the last leg
+// came from, and re-plan from there. Bounded per navigation.
+#define DFS_NAV_MAX_GO_BACKS 2u
+#define DFS_FRONT_BLOCKED_SAMPLES 2u
 typedef enum
 {
     DFS_IDLE,
@@ -61,6 +87,8 @@ typedef struct
     dfs_stage_t     after_turn;
     uint8_t         stack[ROVER_MAP_CAPACITY];
     uint8_t         scanned[ROVER_MAP_CAPACITY];
+    // Exits given up at each stack depth; later ToF samples cannot reopen them.
+    uint8_t         dead_ends[ROVER_MAP_CAPACITY];
     uint8_t         seen[32];
     uint8_t         depth;
     uint8_t         expected_id;
@@ -84,9 +112,19 @@ typedef struct
     uint16_t        target_scan_backup_ms;
     bool            b_target_scan_marker_hold;
     bool            b_target_camera_waiting;
+    uint8_t         leg_returns; // Legs handed back at this node.
     uint32_t        target_camera_wait_started_ms;
     uint8_t         scan_visible_markers[32];
     uint8_t         target_scan_step;
+    uint8_t         target_scan_cycles; // Full scan cycles on this exit.
+    uint8_t         front_blocked_count;
+    bool            b_arrival_known;   // Reached this node by a leg ...
+    map_direction_t arrival_direction; // ... travelling this way ...
+    uint8_t         arrival_from_node; // ... from this node.
+    uint8_t         ladder_step;       // Ladder reverses done at this node.
+    bool            b_ladder_look;     // A look cycle is owed after a reverse.
+    bool            b_ladder_backing;  // The current reverse is a ladder step.
+    uint32_t        front_blocked_sensor_ms;
     float           target_scan_goal_deg;
     const char *    detail;
     bool            input_waiting;
@@ -99,7 +137,21 @@ typedef struct
     uint8_t nav_route[ROVER_MAP_CAPACITY]; // [0] = current node, then hops.
     uint8_t nav_hops;
     uint8_t nav_replans;
+    uint8_t nav_go_backs; // Returns to the previous node in this navigation.
 } onboard_dfs_t;
+
+// Reverse before scan turns when no next marker is in view (default on).
+void onboard_dfs_set_reverse_first (bool b_enabled);
+
+// Give up an exit with no usable marker and pick another (default on).
+void onboard_dfs_set_dead_end_give_up (bool b_enabled);
+
+// Any exit after an arrival, no marker: reverse ladder (default on).
+void onboard_dfs_set_reverse_ladder (bool b_enabled);
+
+// NAVIGATE_TO: after a failed ladder on a straight hop, go back to the
+// previous node and re-plan (default on).
+void onboard_dfs_set_nav_go_back (bool b_enabled);
 
 void onboard_dfs_init (onboard_dfs_t * p_dfs);
 

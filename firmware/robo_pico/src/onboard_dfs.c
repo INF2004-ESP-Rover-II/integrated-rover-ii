@@ -226,8 +226,9 @@ onboard_dfs_note_arrival (onboard_dfs_t * p_dfs, const rover_map_t * p_map)
         {
             return false;
         }
-        p_dfs->stack[p_dfs->depth]   = p_map->current_node;
-        p_dfs->scanned[p_dfs->depth] = 0;
+        p_dfs->stack[p_dfs->depth]     = p_map->current_node;
+        p_dfs->scanned[p_dfs->depth]   = 0;
+        p_dfs->dead_ends[p_dfs->depth] = 0;
         p_dfs->depth++;
         mark_seen(p_dfs, p_map->current_node);
     }
@@ -304,6 +305,37 @@ onboard_dfs_configure (onboard_dfs_t * p_dfs, const char * p_settings)
     return NULL;
 }
 
+static bool g_b_reverse_first = true;
+
+void
+onboard_dfs_set_reverse_first (bool b_enabled)
+{
+    g_b_reverse_first = b_enabled;
+}
+
+static bool g_b_dead_end_give_up = true;
+
+void
+onboard_dfs_set_dead_end_give_up (bool b_enabled)
+{
+    g_b_dead_end_give_up = b_enabled;
+}
+
+static bool g_b_reverse_ladder = true;
+static bool g_b_nav_go_back    = true;
+
+void
+onboard_dfs_set_nav_go_back (bool b_enabled)
+{
+    g_b_nav_go_back = b_enabled;
+}
+
+void
+onboard_dfs_set_reverse_ladder (bool b_enabled)
+{
+    g_b_reverse_ladder = b_enabled;
+}
+
 void
 onboard_dfs_init (onboard_dfs_t * p_dfs)
 {
@@ -372,6 +404,13 @@ begin_node (onboard_dfs_t * p_dfs, mission_t * p_mission,
     p_dfs->detail                    = "READING_NODE_EXITS";
     p_dfs->b_target_scan_marker_hold = false;
     p_dfs->b_target_camera_waiting   = false;
+    p_dfs->leg_returns               = 0;
+    p_dfs->target_scan_cycles        = 0;
+    p_dfs->front_blocked_count       = 0;
+    p_dfs->b_arrival_known           = false;
+    p_dfs->ladder_step               = 0;
+    p_dfs->b_ladder_look             = false;
+    p_dfs->b_ladder_backing          = false;
     memset(p_dfs->scan_visible_markers, 0, sizeof(p_dfs->scan_visible_markers));
 }
 /** @brief Checks shared by START_DFS and NAVIGATE_TO; NULL when allowed. */
@@ -826,6 +865,7 @@ target_scan_pose (onboard_dfs_t * p_dfs, mission_t * p_mission,
     target_selector_set_route(p_selection, route);
     p_dfs->b_target_scan_rotating    = false;
     p_dfs->b_target_scan_backing     = false;
+    p_dfs->b_ladder_backing          = false;
     p_dfs->b_target_scan_marker_hold = false;
     p_dfs->b_target_camera_waiting   = false;
     p_dfs->b_turn_retry_waiting      = false;
@@ -846,8 +886,10 @@ recover_grid_heading (onboard_dfs_t * p_dfs, mission_t * p_mission,
     target_scan_pose(p_dfs, p_mission, p_selection, "RECOVERING_GRID_HEADING",
                      now);
     target_selector_set_route(p_selection, route);
-    p_dfs->b_target_scanning = false;
-    p_dfs->target_scan_step  = 0;
+    p_dfs->b_target_scanning   = false;
+    p_dfs->target_scan_step    = 0;
+    p_dfs->target_scan_cycles  = 0;
+    p_dfs->front_blocked_count = 0;
     // Keep the original exit/stack and reverse budget. A failed command waits
     // for fresh inputs, then the normal turn owner retries this same heading.
     p_dfs->stage = DFS_TURNING;
@@ -906,6 +948,11 @@ start_target_scan (onboard_dfs_t * p_dfs, mission_t * p_mission,
         wrap(p_drive->north_heading_deg + 90.0f * (float) p_dfs->direction +
              offsets[p_dfs->target_scan_step]);
     p_dfs->target_scan_step = (uint8_t) ((p_dfs->target_scan_step + 1u) % 4u);
+    if (p_dfs->target_scan_step == 0 && p_dfs->target_scan_cycles < UINT8_MAX)
+    {
+        p_dfs->target_scan_cycles++;
+        p_dfs->b_ladder_look = false; // The owed look cycle is complete.
+    }
     target_scan_pose(p_dfs, p_mission, p_selection, "TARGET_SCAN_SETTLING",
                      now);
     if (error(p_dfs->target_scan_goal_deg, p_inputs->drive.heading_deg) <= 3.0f)
@@ -925,6 +972,155 @@ start_target_scan (onboard_dfs_t * p_dfs, mission_t * p_mission,
     p_dfs->turn_attempt_started_ms = p_dfs->last_renew_ms = now;
     phase(p_mission, LEG_TURNING, now);
     p_dfs->detail = "TARGET_SCAN_TURNING";
+}
+
+/** @brief True once the scan has cycled enough times to give the exit up. */
+static bool
+target_scan_exhausted (const onboard_dfs_t * p_dfs)
+{
+    return p_dfs->b_target_scanning && p_dfs->target_scan_step == 0 &&
+           p_dfs->target_scan_cycles >= DFS_TARGET_SCAN_GIVE_UP_CYCLES;
+}
+
+/** @brief Count fresh front ToF samples that read the facing exit blocked. */
+static bool
+front_reads_blocked (onboard_dfs_t * p_dfs, const onboard_drive_t * p_drive,
+                     const onboard_dfs_inputs_t * p_inputs)
+{
+    if (p_inputs->drive.sensor_received_ms == p_dfs->front_blocked_sensor_ms)
+    {
+        return p_dfs->front_blocked_count >= DFS_FRONT_BLOCKED_SAMPLES;
+    }
+    p_dfs->front_blocked_sensor_ms = p_inputs->drive.sensor_received_ms;
+
+    uint16_t range     = p_inputs->tof_mm[1];
+    bool     b_facing  = error(wrap(p_drive->north_heading_deg +
+                                    90.0f * (float) p_dfs->direction),
+                               p_inputs->drive.heading_deg) <= 3.0f;
+    bool     b_blocked = b_facing && !(p_inputs->fault_mask & 2u) && range &&
+                     range != 1023u && range < p_dfs->open_distance_mm;
+    p_dfs->front_blocked_count =
+        b_blocked && p_dfs->front_blocked_count < UINT8_MAX
+            ? (uint8_t) (p_dfs->front_blocked_count + 1u)
+        : b_blocked ? p_dfs->front_blocked_count
+                    : 0u;
+    return p_dfs->front_blocked_count >= DFS_FRONT_BLOCKED_SAMPLES;
+}
+
+/**
+ * @brief Mark the explored exit a dead end and choose again from this node.
+ *
+ * Only while exploring: a backtrack or NAVIGATE_TO hop is a known connection.
+ * The node's other exits are re-read, but this one stays blocked.
+ */
+static bool
+give_up_exit (onboard_dfs_t * p_dfs, mission_t * p_mission, rover_map_t * p_map,
+              target_selector_t * p_selection, const char * p_reason,
+              uint32_t now)
+{
+    const map_node_t * p_node = rover_map_find_id(p_map, p_map->current_node);
+    if (!g_b_dead_end_give_up || p_dfs->navigating || p_dfs->backtracking ||
+        !p_node || !p_dfs->depth ||
+        p_node->exits[p_dfs->direction] == MAP_EXIT_TRAVERSED)
+    {
+        return false;
+    }
+    target_scan_pose(p_dfs, p_mission, p_selection, p_reason, now);
+    (void) rover_map_set_exit(p_map, p_node->marker_id, p_dfs->direction,
+                              MAP_EXIT_BLOCKED);
+    p_dfs->dead_ends[p_dfs->depth - 1u] |=
+        (uint8_t) (1u << (unsigned) p_dfs->direction);
+    p_dfs->b_target_scanning   = false;
+    p_dfs->target_scan_step    = 0;
+    p_dfs->target_scan_cycles  = 0;
+    p_dfs->front_blocked_count = 0;
+    target_selector_init(p_selection);
+    sampling(p_dfs, p_mission, now);
+    p_dfs->detail = p_reason;
+    return true;
+}
+
+/** @brief Arrived by a leg (not placed by hand) and facing the exit. */
+static bool
+reverse_ladder_applies (const onboard_dfs_t * p_dfs, bool b_aligned_to_exit)
+{
+    // Turned exits too: the turn swings the rover off the node.
+    return g_b_reverse_ladder && p_dfs->b_arrival_known && b_aligned_to_exit;
+}
+
+/** @brief One ladder reverse; the main loop renews its short motor lease. */
+static void
+reverse_ladder_backup (onboard_dfs_t * p_dfs, mission_t * p_mission,
+                       target_selector_t * p_selection, uint32_t now)
+{
+    uint32_t duration =
+        DFS_REVERSE_LADDER_STEP_MS * (uint32_t) (p_dfs->ladder_step + 1u);
+    target_scan_pose(p_dfs, p_mission, p_selection,
+                     "TARGET_SCAN_BACKUP_SETTLING", now);
+    p_dfs->ladder_step++;
+    p_dfs->b_ladder_look      = true;
+    p_dfs->target_scan_cycles = 0; // Give-up counts looks after the ladder.
+    if (motor_auto_drive_leased(-DFS_TARGET_SCAN_BACKUP_PCT,
+                                ONBOARD_DRIVE_LEASE_MS) != MOTOR_OK)
+    {
+        wait_inputs(p_dfs, p_mission, "TARGET_SCAN_BACKUP_MOTOR_WAIT", now);
+        return;
+    }
+    p_dfs->b_target_scan_backing = true;
+    p_dfs->b_ladder_backing      = true;
+    p_dfs->last_renew_ms         = now;
+    p_dfs->ready_ms              = now + duration;
+    phase(p_mission, LEG_BACKING_UP, now);
+    p_dfs->detail = "REVERSE_LADDER_BACKING_UP";
+}
+
+/**
+ * @brief NAVIGATE_TO: turn round and drive back to the node the last leg came
+ * from (camera-guided, as an ordinary hop); its arrival re-plans the route.
+ */
+static bool
+nav_go_back (onboard_dfs_t * p_dfs, mission_t * p_mission,
+             const rover_map_t * p_map, const onboard_drive_t * p_drive,
+             target_selector_t *          p_selection,
+             const onboard_dfs_inputs_t * p_inputs, uint32_t now)
+{
+    const map_node_t * p_here = rover_map_find_id(p_map, p_map->current_node);
+    const map_node_t * p_prev =
+        rover_map_find_id(p_map, p_dfs->arrival_from_node);
+    unsigned back         = ((unsigned) p_dfs->arrival_direction + 2u) % 4u;
+    int16_t  x_coordinate = 0;
+    int16_t  y_coordinate = 0;
+    if (!g_b_nav_go_back || !p_dfs->navigating ||
+        p_dfs->nav_go_backs >= DFS_NAV_MAX_GO_BACKS || !p_here || !p_prev ||
+        !p_prev->visited || !cell(p_here, back, &x_coordinate, &y_coordinate) ||
+        p_prev->x != x_coordinate || p_prev->y != y_coordinate)
+    {
+        return false;
+    }
+    p_dfs->nav_go_backs++;
+    target_scan_pose(p_dfs, p_mission, p_selection, "NAV_GOING_BACK", now);
+    p_dfs->direction           = (map_direction_t) back;
+    p_dfs->backtracking        = false;
+    p_dfs->expected_id         = p_prev->marker_id;
+    p_dfs->from_node           = p_here->marker_id;
+    p_dfs->b_target_scanning   = false;
+    p_dfs->target_scan_step    = 0;
+    p_dfs->target_scan_cycles  = 0;
+    p_dfs->front_blocked_count = 0;
+    mission_clear_leg(p_mission, now);
+    target_selector_set_route(
+        p_selection, (target_route_t){.enabled     = true,
+                                      .expected_id = p_prev->marker_id,
+                                      .x           = x_coordinate,
+                                      .y           = y_coordinate,
+                                      .direction   = (leg_direction_t) back});
+    if (!aim(p_dfs, p_mission, p_drive, p_inputs, DFS_WAIT_TARGET, now))
+    {
+        onboard_dfs_stop(p_dfs, p_mission, "DFS_TURN_REFUSED", now);
+        return true;
+    }
+    p_dfs->detail = "NAV_GOING_BACK";
+    return true;
 }
 
 /** @brief A short leased reverse after a complete unsuccessful scan. */
@@ -1140,6 +1336,22 @@ onboard_dfs_tick_inputs (onboard_dfs_t * p_dfs, mission_t * p_mission,
             return true;
         }
     }
+    if (p_dfs->stage == DFS_TRAVELLING && p_drive->leg_returned)
+    {
+        // The leg lost its marker while aligning and never left the node:
+        // search again from the same node (no reverse-first: a far marker).
+        p_drive->leg_returned = false;
+        if (++p_dfs->leg_returns > DFS_MAX_LEG_RETURNS)
+        {
+            onboard_dfs_stop(p_dfs, p_mission, "TARGET_LOST_AT_NODE", now);
+            return true;
+        }
+        p_dfs->stage             = DFS_WAIT_TARGET;
+        p_dfs->b_target_scanning = true;
+        target_scan_pose(p_dfs, p_mission, p_selection,
+                         "TARGET_LOST_RESCANNING", now);
+        return true;
+    }
     if (p_dfs->stage == DFS_TRAVELLING)
     {
         if (p_mission->leg.phase != LEG_COMPLETE ||
@@ -1148,7 +1360,12 @@ onboard_dfs_tick_inputs (onboard_dfs_t * p_dfs, mission_t * p_mission,
             onboard_dfs_stop(p_dfs, p_mission, "DFS_ARRIVAL_MISMATCH", now);
             return true;
         }
+        map_direction_t arrived   = p_dfs->direction;
+        uint8_t         came_from = p_dfs->from_node;
         begin_node(p_dfs, p_mission, p_drive, p_selection, now);
+        p_dfs->b_arrival_known   = true;
+        p_dfs->arrival_direction = arrived;
+        p_dfs->arrival_from_node = came_from;
     }
     return false;
 }
@@ -1202,6 +1419,8 @@ nav_at_node (onboard_dfs_t * p_dfs, mission_t * p_mission,
     p_dfs->from_node         = p_node->marker_id;
     p_dfs->b_target_scanning = p_dfs->b_target_scan_rotating = false;
     p_dfs->target_scan_step                                  = 0;
+    p_dfs->target_scan_cycles                                = 0;
+    p_dfs->front_blocked_count                               = 0;
     mission_clear_leg(p_mission, now);
     target_selector_set_route(
         p_selection,
@@ -1388,6 +1607,15 @@ onboard_dfs_tick_tracking (onboard_dfs_t * p_dfs, mission_t * p_mission,
                 target_scan_pose(p_dfs, p_mission, p_selection,
                                  "TARGET_SCAN_BACKUP_SETTLING", now);
             }
+            else if (p_dfs->b_ladder_backing &&
+                     (uint32_t) (now - p_dfs->last_renew_ms) >=
+                         ONBOARD_DRIVE_REFRESH_MS)
+            {
+                // A failed renewal lets the lease stop the motor; the next
+                // tick sees it stopped and settles.
+                (void) motor_auto_renew_lease();
+                p_dfs->last_renew_ms = now;
+            }
             return true;
         }
         if (p_dfs->b_target_scan_rotating)
@@ -1398,6 +1626,14 @@ onboard_dfs_tick_tracking (onboard_dfs_t * p_dfs, mission_t * p_mission,
         if ((int32_t) (now - p_dfs->ready_ms) < 0 || !p_inputs->drive.stopped ||
             (int32_t) (p_inputs->drive.sensor_received_ms - p_dfs->ready_ms) <
                 0)
+        {
+            return true;
+        }
+        if (!p_dfs->b_target_scan_marker_hold && !b_candidate &&
+            p_selection->state != TARGET_LOCKED &&
+            front_reads_blocked(p_dfs, p_drive, p_inputs) &&
+            give_up_exit(p_dfs, p_mission, p_map, p_selection,
+                         "EXIT_GIVEN_UP_FRONT_BLOCKED", now))
         {
             return true;
         }
@@ -1415,6 +1651,12 @@ onboard_dfs_tick_tracking (onboard_dfs_t * p_dfs, mission_t * p_mission,
             {
                 p_dfs->b_target_scan_marker_hold = false;
                 p_selection->b_acquiring         = false;
+                if (target_scan_exhausted(p_dfs) &&
+                    give_up_exit(p_dfs, p_mission, p_map, p_selection,
+                                 "EXIT_GIVEN_UP_NO_MARKER", now))
+                {
+                    return true;
+                }
                 start_target_scan(p_dfs, p_mission, p_drive, p_selection,
                                   p_inputs, now);
                 p_dfs->detail = "MARKER_UNUSABLE_RESUMING_SCAN";
@@ -1444,13 +1686,57 @@ onboard_dfs_tick_tracking (onboard_dfs_t * p_dfs, mission_t * p_mission,
             {
                 return true;
             }
-            uint32_t dwell = p_dfs->b_target_scanning
-                                 ? DFS_TARGET_SCAN_DWELL_MS
-                                 : DFS_TARGET_SCAN_DELAY_MS;
+            bool b_aligned_to_exit =
+                error(wrap(p_drive->north_heading_deg +
+                           90.0f * (float) p_dfs->direction),
+                      p_inputs->drive.heading_deg) <= 3.0f;
+            bool b_ladder = reverse_ladder_applies(p_dfs, b_aligned_to_exit);
+            // Reverse first: before any scan turn, while budget remains.
+            bool b_reverse_first =
+                !b_ladder && g_b_reverse_first && !p_dfs->b_target_scanning &&
+                b_aligned_to_exit &&
+                p_dfs->target_scan_backup_ms < DFS_TARGET_SCAN_BACKUP_TOTAL_MS;
+            // A short look after any reverse; the first look waits longer.
+            bool     b_reversed = b_ladder ? p_dfs->ladder_step != 0
+                                           : g_b_reverse_first &&
+                                             p_dfs->target_scan_backup_ms != 0;
+            uint32_t dwell = p_dfs->b_target_scanning ? DFS_TARGET_SCAN_LOOK_MS
+                             : b_reversed ? DFS_TARGET_SCAN_BACKUP_DWELL_MS
+                                          : DFS_TARGET_SCAN_DELAY_MS;
             if ((uint32_t) (now - p_dfs->stage_started_ms) >=
                 dwell + DFS_SETTLE_MS)
             {
-                if (p_dfs->b_target_scanning && p_dfs->target_scan_step == 0 &&
+                if (target_scan_exhausted(p_dfs) &&
+                    give_up_exit(p_dfs, p_mission, p_map, p_selection,
+                                 "EXIT_GIVEN_UP_NO_MARKER", now))
+                {
+                    return true;
+                }
+                if (b_ladder && p_dfs->ladder_step < DFS_REVERSE_LADDER_STEPS &&
+                    !p_dfs->b_ladder_look &&
+                    (!p_dfs->b_target_scanning || p_dfs->target_scan_step == 0))
+                {
+                    reverse_ladder_backup(p_dfs, p_mission, p_selection, now);
+                    return true;
+                }
+                // Ladder done and its last look found nothing, straight on.
+                if (b_ladder &&
+                    p_dfs->ladder_step >= DFS_REVERSE_LADDER_STEPS &&
+                    !p_dfs->b_ladder_look && p_dfs->b_target_scanning &&
+                    p_dfs->target_scan_step == 0 &&
+                    p_dfs->direction == p_dfs->arrival_direction &&
+                    nav_go_back(p_dfs, p_mission, p_map, p_drive, p_selection,
+                                p_inputs, now))
+                {
+                    return true;
+                }
+                if (b_reverse_first)
+                {
+                    target_scan_backup(p_dfs, p_mission, p_selection, now);
+                    return true;
+                }
+                if (!b_ladder && p_dfs->b_target_scanning &&
+                    p_dfs->target_scan_step == 0 &&
                     !p_dfs->b_target_scan_backup_done &&
                     p_dfs->target_scan_backup_ms <
                         DFS_TARGET_SCAN_BACKUP_TOTAL_MS &&
@@ -1525,6 +1811,10 @@ onboard_dfs_tick_reference (onboard_dfs_t * p_dfs, rover_map_t * p_map,
                            4u;
 
             uint16_t result = p_inputs->tof_mm[index];
+            if (p_dfs->dead_ends[p_dfs->depth - 1u] & (1u << dir))
+            {
+                continue; // Given up: a long ToF return must not reopen it.
+            }
 
             uint8_t code =
                 (p_inputs->fault_mask & (1u << index)) || !result
@@ -1684,6 +1974,8 @@ onboard_dfs_tick_recovery (onboard_dfs_t * p_dfs, mission_t * p_mission,
     p_dfs->from_node         = p_context->p_node->marker_id;
     p_dfs->b_target_scanning = p_dfs->b_target_scan_rotating = false;
     p_dfs->target_scan_step                                  = 0;
+    p_dfs->target_scan_cycles                                = 0;
+    p_dfs->front_blocked_count                               = 0;
     mission_clear_leg(p_mission, now);
     target_selector_set_route(
         p_selection,

@@ -332,9 +332,48 @@ static void test_stopped_acquisition_confirms_off_centre_candidates_without_weak
     arm();confirm();assert(selector.state!=TARGET_LOCKED);
 }
 
+static void test_far_marker_is_not_picked_as_the_next_node(void)
+{
+    // Replay of 27 Nov: only the marker two nodes away (1020 mm) was visible.
+    target_selector_set_max_target_range(726);
+    setup();
+    image.frame.count = 1; image.frame.markers[0] = marker(5, 1020, -1130);
+    arm(); confirm(); confirm();
+    assert(selector.state != TARGET_LOCKED && !mission.leg.configured);
+    assert(!strcmp(selector.detail, "NO_UNAMBIGUOUS_ELIGIBLE_TARGET") && !selector.marker);
+    assert(!target_selector_has_acquisition_candidate(&selector, &map, &image.frame));
+    // The one-node marker comes into view: it is picked, the far one is its reference.
+    image.frame.count = 2; image.frame.markers[0] = marker(10, 484, 51);
+    image.frame.markers[1] = marker(5, 1065, 278);
+    confirm(); frame();
+    assert(selector.state == TARGET_LOCKED && mission.leg.next_target_node == 10);
+    assert(mission.leg.arrival_reference_node == 5);
+    // 05:36 replay: a one-node marker read 588-595 mm from an off-centre stop.
+    setup(); image.frame.count = 1; image.frame.markers[0] = marker(15, 595, 190);
+    arm(); confirm(); frame();
+    assert(selector.state == TARGET_LOCKED && mission.leg.next_target_node == 15);
+    // Once locked, the target is tracked at any range.
+    setup(); image.frame.count = 1; image.frame.markers[0] = marker(10, 484, 51);
+    arm(); confirm(); frame();
+    assert(selector.state == TARGET_LOCKED && mission.leg.next_target_node == 10);
+    image.frame.count = 1; image.frame.markers[0] = marker(10, 700, 0); frame();
+    assert(selector.available && selector.range_mm == 700);
+    // 06:42 replay at the 1.75-node limit: 16 at 720 mm from a short stop is
+    // picked; a two-node marker (1020 mm) is still refused.
+    target_selector_set_max_target_range(865);
+    setup(); image.frame.count = 1; image.frame.markers[0] = marker(16, 720, 414);
+    arm(); confirm(); frame();
+    assert(selector.state == TARGET_LOCKED && mission.leg.next_target_node == 16);
+    setup(); image.frame.count = 1; image.frame.markers[0] = marker(5, 1020, -1130);
+    arm(); confirm(); confirm();
+    assert(selector.state != TARGET_LOCKED && !mission.leg.configured);
+    target_selector_set_max_target_range(0);
+}
+
 int main(void)
 {
     test_stopped_acquisition_confirms_off_centre_candidates_without_weakening_routes();
+    test_far_marker_is_not_picked_as_the_next_node();
     test_wider_window_only_tracks_the_locked_moving_target();
     test_locked_reference_remains_visible_for_alignment_without_changing_selection_limits();
     test_automatic_two_and_nine();

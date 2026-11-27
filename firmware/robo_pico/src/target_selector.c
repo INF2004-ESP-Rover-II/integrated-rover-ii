@@ -7,6 +7,14 @@
 
 #include <stdio.h>
 
+static uint16_t g_max_target_range_mm; // 0 = no limit.
+
+void
+target_selector_set_max_target_range (uint16_t range_mm)
+{
+    g_max_target_range_mm = range_mm;
+}
+
 void
 target_selector_init (target_selector_t * p_selection)
 {
@@ -147,9 +155,11 @@ nearest_target (const camera_frame_t * p_frame, const rover_map_t * p_map,
     {
         const camera_marker_t * p_marker = &p_frame->markers[index];
         if (!marker_usable(p_marker, max_bearing) ||
-            !target_compatible(p_map, p_route, p_marker->id))
+            !target_compatible(p_map, p_route, p_marker->id) ||
+            (g_max_target_range_mm &&
+             p_marker->range_mm > g_max_target_range_mm))
         {
-            continue;
+            continue; // A farther marker is two or more nodes away.
         }
         if (!p_best || p_marker->range_mm < p_best->range_mm)
         {

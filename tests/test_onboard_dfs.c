@@ -41,6 +41,10 @@ static void setup(void)
     turn_result=MOTOR_OK;
     rover_map_init(&map,123);assert(rover_map_start(&map,1)==MAP_OK);
     mission_init(&mission,now);onboard_drive_init(&drive);target_selector_init(&selection);onboard_dfs_init(&dfs);
+    onboard_dfs_set_reverse_first(false); // Old scan order; reverse-first test enables it.
+    onboard_dfs_set_dead_end_give_up(false); // Old scan-forever tests; dead-end tests enable it.
+    onboard_dfs_set_reverse_ladder(true); // Default; needs an arrival, so start-of-run tests are unaffected.
+    drive.dr_disabled=true;drive.learned_speed_mm_s=0;drive.learned_coast_mm=0;drive.speed_calibrated=false;drive.align_lookback=false; // Old-path tests; the timed-finish test enables it.
     inputs=(onboard_dfs_inputs_t){.drive={.stopped=true,.sensor_valid=true,.sensor_received_ms=now,.imu_ok=true,
         .link_ok=true,.camera_fresh=true,.camera_present=true,.camera_status=VISION_STATUS_OK,.front_mm=1023},
         .tof_mm={50,1023,50}};
@@ -163,6 +167,7 @@ static void test_real_leg_arrival_returns_to_scanning_not_mission_complete(void)
     assert(drive.active && dfs.stage==DFS_TRAVELLING && drive_starts==1);
     assert(mission.leg.next_target_node==2 && mission.leg.arrival_reference_node==9);
     assert(map.current_node==0 && dfs.depth==1);
+    assert(!dfs.b_arrival_known); // Placed by hand at the start, not arrived.
     camera.frame.count=1;camera.frame.markers[0]=(camera_marker_t){.id=9,.range_mm=800,.bearing_cdeg=150};step(100);
     camera.frame.markers[0].range_mm=700;step(100);
     camera.frame.markers[0].range_mm=650;step(100);
@@ -228,6 +233,23 @@ static void test_terminal_obstacle_arrival_returns_to_dfs_scanning(void)
     assert(mission.state==MISSION_EXPLORING && map.current_node==2);
     char json[ROVER_MAP_JSON_CAPACITY]; assert(rover_map_format(&map,"",json,sizeof(json)));
     printf("TERMINAL_MAP_JSON:%s\n",json);
+}
+
+static void test_dead_reckoned_arrival_returns_to_dfs_scanning(void)
+{
+    // Same terminal leg with the timed finish on: no slow search, no reverse.
+    setup();drive.dr_disabled=false;camera.frame.count=1;start();
+    for(unsigned i=0;i<50 && !drive.active;++i) step(100);
+    assert(drive.active && !mission.leg.arrival_reference_node && map.current_node==0);
+    camera.frame.status=VISION_STATUS_NO_MARKER;camera.frame.count=0;step(100);
+    assert(mission.leg.phase==LEG_APPROACHING && drive.dr_active && !drive.search_active);
+    for(unsigned i=0;i<80 && drive.active;++i) step(100);
+    assert(!drive.active && drive.arrival_estimated && map.current_node==2);
+    assert(mission.state==MISSION_EXPLORING && mission.dfs_active && !drive.search_used);
+    step(100);
+    assert(dfs.active && dfs.depth==2 && mission.leg.phase==LEG_SCANNING && map.current_node==2);
+    // The arrival leg's direction is kept for the reverse ladder.
+    assert(dfs.b_arrival_known && dfs.arrival_direction==MAP_NORTH && dfs.arrival_from_node==1 && !dfs.ladder_step);
 }
 
 static void test_blocked_sides_do_not_get_redundant_scan_turns(void)
@@ -1140,6 +1162,350 @@ static void test_front_stop_during_camera_wait_arrives_then_turns_to_next_exit(v
     assert(map.current_node==2 && dfs.depth==2 && drive_starts==1);
 }
 
+static void test_no_marker_reverses_first_in_steps_then_scans(void)
+{
+    // 27 Nov: overshoots hid the next marker below the frame. Reverse first,
+    // in short steps with a look after each, before any scan turn.
+    setup();onboard_dfs_set_reverse_first(true);
+    camera.frame.status=VISION_STATUS_NO_MARKER;camera.frame.count=0;start();
+    for(unsigned i=0;i<60 && !dfs.b_target_scan_backing;++i) step(100);
+    assert(dfs.b_target_scan_backing && scan_backups==1 && !turns && !drive_starts);
+    uint32_t first=now;
+    for(unsigned i=0;i<200 && scan_backup_ms<DFS_TARGET_SCAN_BACKUP_TOTAL_MS;++i) step(100);
+    assert(scan_backup_ms==DFS_TARGET_SCAN_BACKUP_TOTAL_MS && !turns);
+    assert(scan_backups==DFS_TARGET_SCAN_BACKUP_TOTAL_MS/DFS_TARGET_SCAN_BACKUP_MS);
+    assert(now-first<=6000u); // Five 0.3 s steps with ~1 s looks, not minutes.
+    for(unsigned i=0;i<60 && !dfs.b_target_scan_rotating;++i) step(100);
+    assert(dfs.b_target_scan_rotating && turns==1 && map.current_node==1 && !drive_starts);
+    // The next marker coming into view mid-reverse stops it and is used.
+    setup();onboard_dfs_set_reverse_first(true);
+    camera.frame.status=VISION_STATUS_NO_MARKER;camera.frame.count=0;start();
+    for(unsigned i=0;i<60 && !dfs.b_target_scan_backing;++i) step(100);
+    assert(dfs.b_target_scan_backing);
+    sight_marker_during_scan(2,100);
+    assert(scan_backups==1 && !turns);
+    for(unsigned i=0;i<25;++i) scan_tick(100);
+    for(unsigned i=0;i<40 && !drive.active;++i) step(100);
+    assert(drive.active && mission.leg.next_target_node==2 && !turns); // Leg started, no scan turn.
+    onboard_dfs_set_reverse_first(false);
+}
+
+static void test_alignment_loss_on_node_rescans_from_the_same_node(void)
+{
+    // 06:19 replay: 16 locked far and 14 deg off; lost while lining up; the
+    // old recovery reversed away and cancelled navigation.
+    setup();drive.align_lookback=true;
+    camera.frame.count=1;camera.frame.markers[0]=(camera_marker_t){.id=2,.range_mm=700,.bearing_cdeg=1400};
+    start();
+    unsigned returns=0;
+    for(unsigned round=0;round<DFS_MAX_LEG_RETURNS+1 && dfs.active;++round) {
+        camera.frame.status=VISION_STATUS_OK;camera.frame.count=1;
+        for(unsigned i=0;i<200 && !(drive.active && drive.aligning);++i) {
+            if(motor_status==MOTOR_AUTO_RUNNING) { motor_status=MOTOR_AUTO_HEADING_REACHED; inputs.drive.stopped=true; }
+            step(100);
+        }
+        assert(drive.active && drive.aligning && drive.b_departure_pending && map.current_node==1);
+        camera.frame.status=VISION_STATUS_NO_MARKER;camera.frame.count=0;
+        for(unsigned i=0;i<100 && drive.active;++i) {
+            if(motor_status==MOTOR_AUTO_RUNNING) { motor_status=MOTOR_AUTO_HEADING_REACHED; inputs.drive.stopped=true; }
+            step(100);
+        }
+        assert(!drive.active && !drive_starts && !scan_backups && map.current_node==1);
+        step(100);
+        if(++returns<=DFS_MAX_LEG_RETURNS) {
+            assert(dfs.active && dfs.stage==DFS_WAIT_TARGET && dfs.leg_returns==returns);
+            assert(mission.state==MISSION_EXPLORING && mission.dfs_active && dfs.depth==1);
+            assert(!strcmp(dfs.detail,"TARGET_LOST_RESCANNING") || dfs.b_target_scanning);
+        }
+    }
+    assert(!dfs.active && !strcmp(dfs.detail,"TARGET_LOST_AT_NODE") && map.current_node==1);
+    assert(!drive_starts && !scan_backups);
+}
+
+static bool saw_detail(const char *want,unsigned max_ticks,uint32_t *p_when)
+{
+    for(unsigned i=0;i<max_ticks;++i) {
+        step(100);
+        if(!strcmp(dfs.detail,want)) { if(p_when) *p_when=now; return true; }
+    }
+    return false;
+}
+static void test_exit_without_marker_is_given_up_after_two_scan_cycles(void)
+{
+    // 13:15 replay: 16 faced its chosen exit with no marker and cycled
+    // -10/0/+10/0 forever while the right side was open.
+    setup();onboard_dfs_set_dead_end_give_up(true);inputs.tof_mm[2]=1023;
+    camera.frame.status=VISION_STATUS_NO_MARKER;camera.frame.count=0;start();
+    for(unsigned i=0;i<100 && !dfs.b_target_scan_rotating;++i) step(100);
+    assert(dfs.b_target_scan_rotating && dfs.direction==MAP_NORTH);
+    uint32_t first_turn=now,given_up=0;unsigned turns_before=turns;
+    assert(saw_detail("EXIT_GIVEN_UP_NO_MARKER",1000,&given_up));
+    // Two full cycles (8 poses, 2 s looks) first, not a hair trigger.
+    assert(given_up-first_turn>=8u*DFS_TARGET_SCAN_LOOK_MS-DFS_TARGET_SCAN_LOOK_MS);
+    assert(given_up-first_turn<=40000u && turns-turns_before>=6);
+    const map_node_t *node=rover_map_find_id(&map,1);
+    assert(node->exits[MAP_NORTH]==MAP_EXIT_BLOCKED && dfs.dead_ends[0]==(1u<<MAP_NORTH));
+    assert(dfs.active && mission.dfs_active && map.current_node==1 && dfs.depth==1 && !drive_starts);
+    assert(dfs.stage==DFS_SAMPLING && !dfs.b_target_scanning && motor_status==MOTOR_AUTO_STOPPED);
+    // The front still reads 1023 while re-sampling: it must not reopen.
+    for(unsigned i=0;i<40 && dfs.stage!=DFS_WAIT_TARGET;++i) step(100);
+    assert(node->exits[MAP_NORTH]==MAP_EXIT_BLOCKED);
+    assert(dfs.stage==DFS_WAIT_TARGET && dfs.direction==MAP_EAST && turn_target==90);
+    assert(selection.route.enabled && selection.route.x==1 && selection.route.y==0);
+    // A marker on the open side is then used.
+    camera.frame.status=VISION_STATUS_OK;camera.frame.count=1;
+    camera.frame.markers[0]=(camera_marker_t){.id=2,.range_mm=500,.bearing_cdeg=100};
+    for(unsigned i=0;i<60 && !drive.active;++i) step(100);
+    assert(drive.active && mission.leg.next_target_node==2 && dfs.active);
+    onboard_dfs_set_dead_end_give_up(false);
+}
+static void test_front_blocked_while_searching_gives_the_exit_up_at_once(void)
+{
+    setup();onboard_dfs_set_dead_end_give_up(true);inputs.tof_mm[2]=1023;
+    camera.frame.status=VISION_STATUS_NO_MARKER;camera.frame.count=0;start();
+    for(unsigned i=0;i<40 && dfs.stage!=DFS_WAIT_TARGET;++i) step(100);
+    assert(dfs.stage==DFS_WAIT_TARGET && dfs.direction==MAP_NORTH);
+    assert(rover_map_find_id(&map,1)->exits[MAP_NORTH]==MAP_EXIT_OPEN);
+    unsigned turns_before=turns;
+    // One blocked sample, a faulty one, zero and 1023 never count.
+    inputs.tof_mm[1]=400;step(100);inputs.tof_mm[1]=1023;step(100);
+    inputs.tof_mm[1]=400;inputs.fault_mask=2u;step(100);step(100);inputs.fault_mask=0;
+    inputs.tof_mm[1]=0;step(100);step(100);inputs.tof_mm[1]=1023;step(100);step(100);
+    assert(rover_map_find_id(&map,1)->exits[MAP_NORTH]==MAP_EXIT_OPEN && dfs.stage==DFS_WAIT_TARGET);
+    // Two fresh blocked samples while facing the exit: give it up now.
+    inputs.tof_mm[1]=400;
+    assert(saw_detail("EXIT_GIVEN_UP_FRONT_BLOCKED",5,NULL));
+    assert(rover_map_find_id(&map,1)->exits[MAP_NORTH]==MAP_EXIT_BLOCKED);
+    assert(turns==turns_before && !scan_backups && !drive_starts && map.current_node==1);
+    for(unsigned i=0;i<40 && dfs.stage!=DFS_WAIT_TARGET;++i) step(100);
+    assert(dfs.stage==DFS_WAIT_TARGET && dfs.direction==MAP_EAST && dfs.active);
+    onboard_dfs_set_dead_end_give_up(false);
+}
+static void test_dead_end_start_with_no_markers_finishes_instead_of_spinning(void)
+{
+    // Only north looks open, no marker anywhere: give it up, read the last
+    // side, give that up too, then the map is exhausted, not a 60 s loop.
+    setup();onboard_dfs_set_dead_end_give_up(true);
+    camera.frame.status=VISION_STATUS_NO_MARKER;camera.frame.count=0;start();
+    for(unsigned i=0;i<3000 && dfs.active;++i) step(100);
+    assert(!dfs.active && dfs.stage==DFS_FINISHED && !strcmp(dfs.detail,"DFS_EXHAUSTED"));
+    const map_node_t *node=rover_map_find_id(&map,1);
+    for(unsigned dir=0;dir<4;++dir) assert(node->exits[dir]==MAP_EXIT_BLOCKED);
+    assert(!drive_starts && map.current_node==1 && map.count==1);
+    onboard_dfs_set_dead_end_give_up(false);
+}
+static void test_marker_found_on_second_cycle_is_still_used_with_give_up(void)
+{
+    setup();onboard_dfs_set_dead_end_give_up(true);inputs.tof_mm[2]=1023;
+    camera.frame.status=VISION_STATUS_NO_MARKER;camera.frame.count=0;start();
+    for(unsigned i=0;i<400 && dfs.target_scan_cycles<1;++i) step(100);
+    assert(dfs.target_scan_cycles==1 && dfs.active);
+    camera.frame.status=VISION_STATUS_OK;camera.frame.count=1;
+    camera.frame.markers[0]=(camera_marker_t){.id=2,.range_mm=500,.bearing_cdeg=100};
+    for(unsigned i=0;i<80 && !drive.active;++i) step(100);
+    assert(drive.active && mission.leg.next_target_node==2);
+    assert(rover_map_find_id(&map,1)->exits[MAP_NORTH]==MAP_EXIT_OPEN && !dfs.dead_ends[0]);
+    onboard_dfs_set_dead_end_give_up(false);
+}
+static void test_backtrack_and_navigation_hops_are_never_given_up(void)
+{
+    start_target_scan_test();onboard_dfs_set_dead_end_give_up(true);
+    dfs.expected_id=2;dfs.backtracking=true;inputs.tof_mm[1]=400;
+    uint32_t revision=map.revision;
+    for(unsigned i=0;i<600;++i) {
+        step(100);assert(dfs.active && dfs.stage==DFS_WAIT_TARGET && map.revision==revision);
+        assert(strncmp(dfs.detail,"EXIT_GIVEN_UP",13) && !dfs.dead_ends[0]);
+    }
+    start_target_scan_test();onboard_dfs_set_dead_end_give_up(true);
+    dfs.navigating=true;inputs.tof_mm[1]=400;revision=map.revision;
+    for(unsigned i=0;i<600;++i) {
+        step(100);assert(dfs.active && dfs.stage==DFS_WAIT_TARGET && map.revision==revision);
+    }
+    onboard_dfs_set_dead_end_give_up(false);
+}
+
+// Reverse-ladder fixture: as if the rover had just arrived travelling north.
+static void start_after_arrival(map_direction_t arrived)
+{
+    setup();camera.frame.status=VISION_STATUS_NO_MARKER;camera.frame.count=0;start();
+    dfs.b_arrival_known=true;dfs.arrival_direction=arrived;
+}
+typedef struct { unsigned count; uint32_t started[8],length[8]; unsigned turns_before[8]; } ladder_log_t;
+static void run_logging_ladder(ladder_log_t *p_log,unsigned ticks)
+{
+    bool was=false;
+    for(unsigned i=0;i<ticks && dfs.active;++i) {
+        step(100);
+        if(dfs.b_ladder_backing && !was) { assert(p_log->count<8);p_log->started[p_log->count]=now;p_log->turns_before[p_log->count]=turns;p_log->count++; }
+        if(!dfs.b_ladder_backing && was) p_log->length[p_log->count-1]=now-p_log->started[p_log->count-1];
+        was=dfs.b_ladder_backing;
+        assert(dfs.active && map.current_node==1 && !drive_starts);
+    }
+}
+static void test_straight_on_overshoot_reverses_1_then_2_s_with_looks_between(void)
+{
+    for(unsigned navigating=0;navigating<2;++navigating) {
+        start_after_arrival(MAP_NORTH);
+        for(unsigned i=0;i<40 && dfs.stage!=DFS_WAIT_TARGET;++i) step(100);
+        assert(dfs.stage==DFS_WAIT_TARGET && !turns);
+        dfs.navigating=navigating; // NAVIGATE_TO hops use the same search.
+        unsigned renewals_before=renewals;
+        ladder_log_t log={0};run_logging_ladder(&log,900);
+        assert(log.count==DFS_REVERSE_LADDER_STEPS);
+        for(unsigned k=0;k<log.count;++k) {
+            uint32_t want=DFS_REVERSE_LADDER_STEP_MS*(k+1u);
+            assert(log.length[k]>=want && log.length[k]<=want+100u);
+        }
+        assert(log.turns_before[0]==0); // First look is straight ahead from the node.
+        for(unsigned k=1;k<log.count;++k) assert(log.turns_before[k]>=log.turns_before[k-1]+3);
+        assert(renewals>renewals_before+25); // 3 s on a 250 ms lease: renewed.
+        assert(dfs.target_scan_backup_ms==0); // The old 1.5 s budget is untouched.
+        unsigned backups=scan_backups;
+        for(unsigned i=0;i<600;++i) { step(100);assert(!dfs.b_target_scan_backing && dfs.active); }
+        assert(scan_backups==backups && turns>log.turns_before[log.count-1]+3); // Then the normal search.
+    }
+}
+static void test_marker_seen_mid_ladder_reverse_stops_and_is_used(void)
+{
+    start_after_arrival(MAP_NORTH);
+    for(unsigned i=0;i<400 && dfs.ladder_step<2;++i) step(100);
+    assert(dfs.ladder_step==2 && dfs.b_ladder_backing);
+    for(unsigned i=0;i<5;++i) step(100);
+    assert(dfs.b_ladder_backing);
+    sight_marker_during_scan(2,100);
+    assert(!dfs.b_ladder_backing && !dfs.b_target_scan_backing);
+    for(unsigned i=0;i<25;++i) scan_tick(100);
+    for(unsigned i=0;i<60 && !drive.active;++i) step(100);
+    assert(drive.active && mission.leg.next_target_node==2 && dfs.ladder_step==2);
+}
+static void test_ladder_after_any_arrival_but_not_at_the_start(void)
+{
+    // 14:06 replay: arrived at 16 going north, turned west; the turn swung the
+    // rover off the node and the next marker out of view. Ladder there too.
+    start_after_arrival(MAP_EAST);
+    ladder_log_t log={0};run_logging_ladder(&log,600);
+    assert(log.count==DFS_REVERSE_LADDER_STEPS && dfs.direction==MAP_NORTH);
+    for(unsigned k=0;k<log.count;++k) assert(log.length[k]>=DFS_REVERSE_LADDER_STEP_MS*(k+1u));
+    assert(dfs.target_scan_backup_ms==0); // Not the old 0.3 s steps.
+    // Start of a run: placed by hand on the node, no arrival.
+    setup();camera.frame.status=VISION_STATUS_NO_MARKER;camera.frame.count=0;start();
+    for(unsigned i=0;i<600;++i) { step(100);assert(!dfs.b_ladder_backing && !dfs.ladder_step); }
+    // Disabled: old behaviour even after an arrival.
+    start_after_arrival(MAP_NORTH);onboard_dfs_set_reverse_ladder(false);
+    for(unsigned i=0;i<600;++i) { step(100);assert(!dfs.b_ladder_backing); }
+    onboard_dfs_set_reverse_ladder(true);
+}
+static void test_ladder_reverse_stops_on_inputs_estop_and_lease_loss(void)
+{
+    for(unsigned cause=0;cause<3;++cause) {
+        start_after_arrival(MAP_NORTH);
+        for(unsigned i=0;i<100 && !dfs.b_ladder_backing;++i) step(100);
+        assert(dfs.b_ladder_backing && motor_status==MOTOR_AUTO_RUNNING);
+        unsigned backups=scan_backups;
+        if(cause==0) {
+            inputs.drive.link_ok=false;step(100);
+            assert(dfs.active && dfs.input_waiting && motor_status==MOTOR_AUTO_STOPPED);
+            inputs.drive.link_ok=true;for(unsigned i=0;i<10;++i) step(100);
+            // The interrupted step counts; it is not restarted on recovery.
+            assert(dfs.active && !dfs.b_ladder_backing && dfs.ladder_step==1 && scan_backups==backups);
+        } else if(cause==1) {
+            inputs.drive.safety_latched=true;step(100);
+            assert(!dfs.active && motor_status==MOTOR_AUTO_STOPPED);
+        } else {
+            lease_ok=false;step(100);motor_status=MOTOR_AUTO_STOPPED;step(100); // Lease ran out.
+            assert(dfs.active && !dfs.b_ladder_backing && dfs.ladder_step==1 && scan_backups==backups);
+        }
+        assert(map.current_node==1 && !drive_starts);
+        lease_ok=true;inputs.drive.safety_latched=false;
+    }
+}
+static void test_ladder_then_give_up_counts_looks_after_the_last_reverse(void)
+{
+    start_after_arrival(MAP_NORTH);onboard_dfs_set_dead_end_give_up(true);
+    inputs.tof_mm[2]=1023;
+    ladder_log_t log={0};bool given=false;uint32_t when=0;
+    for(unsigned i=0;i<1500 && !given;++i) {
+        step(100);
+        if(dfs.b_ladder_backing && (!log.count || log.length[log.count-1])) { log.started[log.count]=now;log.count++; }
+        if(!dfs.b_ladder_backing && log.count && !log.length[log.count-1]) log.length[log.count-1]=now-log.started[log.count-1];
+        if(!strcmp(dfs.detail,"EXIT_GIVEN_UP_NO_MARKER")) { given=true;when=now; }
+    }
+    assert(given && log.count==DFS_REVERSE_LADDER_STEPS);
+    assert(when-log.started[DFS_REVERSE_LADDER_STEPS-1u]>=DFS_REVERSE_LADDER_STEPS*DFS_REVERSE_LADDER_STEP_MS+8u*DFS_TARGET_SCAN_LOOK_MS-DFS_TARGET_SCAN_LOOK_MS);
+    onboard_dfs_set_dead_end_give_up(false);
+}
+
+// NAVIGATE_TO go-back fixture: line 1(0,0) - 2(0,1) - 3(0,2), at 2 heading
+// for 3, as if just arrived at 2 from `from` travelling `arrived`.
+static void start_nav_after_arrival(map_direction_t arrived,uint8_t from)
+{
+    setup();onboard_dfs_set_nav_go_back(true);
+    assert(rover_map_add(&map,2,0,1,true)==MAP_OK);
+    assert(rover_map_add(&map,3,0,2,true)==MAP_OK);
+    assert(rover_map_add(&map,4,-1,1,true)==MAP_OK);
+    static const struct { uint8_t a; map_direction_t d; uint8_t b; } links[]={{1,MAP_NORTH,2},{2,MAP_NORTH,3},{4,MAP_EAST,2}};
+    for(unsigned i=0;i<3;++i) {
+        assert(rover_map_set_exit(&map,links[i].a,links[i].d,MAP_EXIT_TRAVERSED)==MAP_OK);
+        assert(rover_map_set_exit(&map,links[i].b,(map_direction_t)((links[i].d+2u)%4u),MAP_EXIT_TRAVERSED)==MAP_OK);
+    }
+    rover_map_depart(&map);assert(rover_map_arrive(&map,2)==MAP_OK);
+    drive.frame_valid=true;drive.north_heading_deg=0;
+    camera.frame.status=VISION_STATUS_NO_MARKER;camera.frame.count=0;
+    assert(!strcmp(onboard_dfs_navigate(&dfs,&mission,&map,&drive,&selection,&inputs,3,now),"STARTED"));
+    dfs.b_arrival_known=true;dfs.arrival_direction=arrived;dfs.arrival_from_node=from;
+}
+static void test_nav_overshoot_reverses_then_goes_back_to_previous_node(void)
+{
+    // 14:35 replay: shortest path reached 6 by estimate, overshot, reversed
+    // 1 s and 2 s, then searched forward for minutes. Now: go back to 16.
+    start_nav_after_arrival(MAP_NORTH,1);
+    ladder_log_t log={0};
+    for(unsigned i=0;i<900 && strcmp(dfs.detail,"NAV_GOING_BACK");++i) {
+        bool was=dfs.b_ladder_backing;step(100);
+        if(dfs.b_ladder_backing && !was) log.count++;
+        assert(dfs.active && dfs.navigating && !drive_starts);
+    }
+    assert(!strcmp(dfs.detail,"NAV_GOING_BACK") && log.count==DFS_REVERSE_LADDER_STEPS);
+    assert(dfs.nav_go_backs==1 && dfs.direction==MAP_SOUTH && dfs.expected_id==1 && dfs.from_node==2);
+    assert(selection.route.enabled && selection.route.expected_id==1 && selection.route.x==0 && selection.route.y==0);
+    assert(dfs.stage==DFS_TURNING && turn_target==180 && map.current_node==2);
+    // The previous node's marker comes into view: drive back to it.
+    for(unsigned i=0;i<5;++i) step(100);
+    camera.frame.status=VISION_STATUS_OK;camera.frame.count=1;
+    camera.frame.markers[0]=(camera_marker_t){.id=1,.range_mm=540,.bearing_cdeg=100};
+    for(unsigned i=0;i<80 && !drive.active;++i) step(100);
+    assert(drive.active && dfs.stage==DFS_TRAVELLING && mission.leg.next_target_node==1);
+    // Arrival at 1 re-plans the route from there: 1 > 2 > 3, facing north.
+    onboard_drive_init(&drive);drive.frame_valid=true;drive.north_heading_deg=0;
+    rover_map_depart(&map);assert(rover_map_arrive(&map,1)==MAP_OK);
+    assert(onboard_dfs_note_arrival(&dfs,&map));
+    dfs.stage=DFS_AT_NODE;inputs.drive.heading_deg=180;step(100);
+    char route[64];onboard_dfs_format_route(&dfs,route,sizeof(route));
+    assert(!strcmp(route,"1>2>3") && dfs.expected_id==2 && dfs.direction==MAP_NORTH && dfs.active);
+}
+static void test_nav_go_back_only_straight_on_bounded_and_switchable(void)
+{
+    // Turned hop (came from 4 going east, now heading north): ladder only.
+    start_nav_after_arrival(MAP_EAST,4);
+    for(unsigned i=0;i<900;++i) { step(100);assert(strcmp(dfs.detail,"NAV_GOING_BACK") && dfs.active); }
+    assert(dfs.ladder_step==DFS_REVERSE_LADDER_STEPS && !dfs.nav_go_backs && dfs.direction==MAP_NORTH);
+    // Used up for this navigation.
+    start_nav_after_arrival(MAP_NORTH,1);dfs.nav_go_backs=DFS_NAV_MAX_GO_BACKS;
+    for(unsigned i=0;i<900;++i) { step(100);assert(strcmp(dfs.detail,"NAV_GOING_BACK") && dfs.direction==MAP_NORTH); }
+    // Switched off.
+    start_nav_after_arrival(MAP_NORTH,1);onboard_dfs_set_nav_go_back(false);
+    for(unsigned i=0;i<900;++i) { step(100);assert(strcmp(dfs.detail,"NAV_GOING_BACK")); }
+    onboard_dfs_set_nav_go_back(true);
+    // A marker found during the ladder is still used; no go-back.
+    start_nav_after_arrival(MAP_NORTH,1);
+    for(unsigned i=0;i<200 && dfs.ladder_step<2;++i) step(100);
+    for(unsigned i=0;i<25;++i) step(100);
+    camera.frame.status=VISION_STATUS_OK;camera.frame.count=1;
+    camera.frame.markers[0]=(camera_marker_t){.id=3,.range_mm=520,.bearing_cdeg=100};
+    for(unsigned i=0;i<80 && !drive.active;++i) step(100);
+    assert(drive.active && mission.leg.next_target_node==3 && !dfs.nav_go_backs);
+}
+
 int main(void)
 {
     test_dfs_node_limit_settings_are_validated_atomically();
@@ -1193,6 +1559,9 @@ int main(void)
     test_cancel_fault_and_no_target_cannot_fake_completion();
     test_turn_completion_waits_for_idle_snapshot();
     test_terminal_obstacle_arrival_returns_to_dfs_scanning();
+    test_dead_reckoned_arrival_returns_to_dfs_scanning();
+    test_no_marker_reverses_first_in_steps_then_scans();
+    test_alignment_loss_on_node_rescans_from_the_same_node();
     test_blocked_sides_do_not_get_redundant_scan_turns();
     test_dfs_turn_retries_after_three_seconds_with_sixty_second_limit();
     test_dfs_turn_success_before_or_after_retry_and_at_deadline();
@@ -1201,6 +1570,18 @@ int main(void)
     test_dfs_turn_still_waits_on_stopped_motor_or_failed_lease();
     test_selected_target_drifts_outside_ten_degrees_and_aligns_before_departure();
     test_missing_tracking_markers_recover_without_cancelling_dfs_stack();
+    test_exit_without_marker_is_given_up_after_two_scan_cycles();
+    test_front_blocked_while_searching_gives_the_exit_up_at_once();
+    test_dead_end_start_with_no_markers_finishes_instead_of_spinning();
+    test_marker_found_on_second_cycle_is_still_used_with_give_up();
+    test_backtrack_and_navigation_hops_are_never_given_up();
+    test_straight_on_overshoot_reverses_1_then_2_s_with_looks_between();
+    test_marker_seen_mid_ladder_reverse_stops_and_is_used();
+    test_ladder_after_any_arrival_but_not_at_the_start();
+    test_ladder_reverse_stops_on_inputs_estop_and_lease_loss();
+    test_ladder_then_give_up_counts_looks_after_the_last_reverse();
+    test_nav_overshoot_reverses_then_goes_back_to_previous_node();
+    test_nav_go_back_only_straight_on_bounded_and_switchable();
     puts("Onboard DFS branch/cycle/backtracking, ToF scans, arrival continuation and exhaustion tests passed");
     return 0;
 }

@@ -22,7 +22,7 @@ import uuid
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'rover_mapping'))
 from tkinter import ttk
 from laptop_navigation import LaptopNavigator
-from mission_display import parse_mission_report, parse_target_selection, parse_dfs_reply, parse_dfs_tracking, parse_dfs_state, parse_nav_reply, LEG_FIELDS
+from mission_display import parse_mission_report, parse_target_selection, parse_dfs_reply, parse_dfs_tracking, parse_dfs_state, parse_nav_reply, parse_cal_reply, LEG_FIELDS
 from rover_camera import RoverCameraCache, QUALITY_NAMES
 from onboard_map import OnboardMapCache
 from mqtt_binary import encode_command, encode_heartbeat
@@ -392,6 +392,8 @@ class RobotGUI:
         tk.Entry(nav_frame, textvariable=self.current_node_id, width=4).pack(side='left')
         tk.Button(nav_frame, text="Set current node", command=self.request_set_current,
                   bg='#8e44ad', fg='white').pack(side='left', padx=6)
+        tk.Button(nav_frame, text="Calibrate speed", command=self.request_speed_calibration,
+                  bg='#d35400', fg='white').pack(side='left', padx=(18, 6))
         nav_status = tk.Label(nav_frame, textvariable=self.nav_status, fg='#2ecc71', bg='#34495e',
                               anchor='w', justify='left')
         nav_status.pack(side='left', padx=12, fill='x', expand=True)
@@ -877,6 +879,18 @@ class RobotGUI:
             return
         if self.send_command('SET_CURRENT:%d' % node):
             self.nav_status.set('Placing rover on node %d; waiting for RoboPico...' % node)
+
+    def request_speed_calibration(self):
+        """Rover faces a wall 75-100 cm away; it drives ~1.5 s and measures its speed."""
+        if not self.connected:
+            self.nav_status.set("Connect to the broker first.")
+            return
+        if (self.active_command is not None or self.pressed_keys or
+                self.manual_turn_target is not None or self.heading_zero_pending):
+            self.nav_status.set("Stop driving and release the keys first.")
+            return
+        if self.send_command('CAL_SPEED'):
+            self.nav_status.set('Speed calibration requested: rover will drive forward ~1.5 s toward the wall...')
 
     def cancel_navigation(self):
         if self.send_command('STOP_DFS'):
@@ -1586,6 +1600,16 @@ class RobotGUI:
                 self.dfs_tracking_text.set(tracking.display_text)
                 if previous_tracking is None or previous_tracking.change_key != tracking.change_key:
                     self.log(f'[{ts}] RoboPico tracking: ' + tracking.log_text)
+                return
+            if payload.startswith(('CAL_ACK:', 'CAL_REFUSED:')):
+                try:
+                    cal = parse_cal_reply(payload)
+                except ValueError:
+                    return
+                self.nav_status.set(cal.message)
+                self.dfs_feedback.set(cal.message)
+                self.dfs_feedback_label.config(fg='#e74c3c' if cal.error else '#2ecc71')
+                self.log(f'[{ts}] RoboPico CAL: ' + cal.message)
                 return
             if payload.startswith(('NAV_ACK:', 'NAV_REFUSED:', 'NAV_EVENT:')):
                 try:
