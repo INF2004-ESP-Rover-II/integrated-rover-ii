@@ -256,7 +256,7 @@ robot/command  7 bytes  4d41505f474554   (MAP_GET, still text)
 
 **How to run:** fake rover and dashboard. Hold W until the front obstacle stops the rover, then hold S to back away.
 
-**Expected:** one `Front obstacle: W disabled` message at 150 mm while other keys still drive; one `Front clear: W enabled` message once past 200 mm, with no on/off messages in between.
+**Expected:** one `Front obstacle: W disabled` message at the stop line while other keys still drive; one `Front clear: W enabled` message once 50 mm past it, with no on/off messages in between. On the rover the stop line is 400 mm (FR-18), so W is enabled again past 450 mm. The fake rover used for the run below stops at 150 mm and enables W past 200 mm.
 
 **Result (27 Nov, fake rover):**
 ```
