@@ -52,7 +52,11 @@ typedef struct
 
 uint8_t tof_init (const uint8_t xshut_pins[TOF_SENSOR_COUNT]);
 
+// Sensors answering now; changes as faulted sensors are reset and recovered.
 uint8_t tof_online_mask (void);
+
+// Times this sensor was reset and brought back since boot (diagnostic).
+uint16_t tof_recovery_count (tof_sensor_t sensor);
 
 // Interpret status before packing. Successful ranges >1 m become 1023;
 // every warning/error status (including 2/4) is unavailable/unknown (0).
@@ -68,7 +72,8 @@ void tof_distance_set (uint32_t * p_packed, tof_sensor_t sensor,
                        uint16_t distance_mm);
 
 // Poll once without waiting for a measurement. Output is cleared on every call,
-// so an old distance can never be mistaken for a fresh reading.
+// so an old distance can never be mistaken for a fresh reading. Also detects a
+// sensor that stopped answering and recovers it in the background.
 
 void tof_poll (tof_readings_t * p_readings);
 

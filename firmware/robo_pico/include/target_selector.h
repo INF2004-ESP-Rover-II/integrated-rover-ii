@@ -71,6 +71,10 @@ typedef struct
 
 void target_selector_init (target_selector_t * p_selector);
 
+// Longest range a marker may read and still be picked as the next node
+// (one node away). 0 = no limit. Kept across target_selector_init.
+void target_selector_set_max_target_range (uint16_t range_mm);
+
 void target_selector_set_route (target_selector_t * p_selector,
                                 target_route_t      route);
 

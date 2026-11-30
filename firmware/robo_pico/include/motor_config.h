@@ -44,9 +44,9 @@
     250 /* within 25 deg of target: rotate slowly                              \
          */
 #define MC_ROT_FAST_PCT                                                        \
-    60                    /* rotate-on-spot effort, far from target           \
+    75                    /* rotate-on-spot effort, far from target           \
                               (floor calibration 30 Oct) */
-#define MC_ROT_SLOW_PCT 40 /* rotate-on-spot effort, near target */
+#define MC_ROT_SLOW_PCT 60 /* rotate-on-spot effort, near target (40 stalled) */
 
 /* Heading hold: turn trim = KP * error, error in tenths of a degree.
  * KP_NUM/KP_DEN = 2/10 -> 2 % turn effort per 1 deg of error. */
