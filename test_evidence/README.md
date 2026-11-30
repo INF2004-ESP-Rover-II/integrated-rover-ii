@@ -4,24 +4,24 @@ These tests are checked with code and output, not a video, as the prof said on 2
 
 Each test shows the code that does the test, how to run it, and the output. The output files are in this folder.
 
-| ID | Req | Owner | Result | Date | Commit | Output |
-|---|---|---|---|---|---|---|
-| M8 | FR-40 | Zi Ying | Pass | 2026-11-26 | `99da84f` (main) | `M8_M14_host_tests_main.txt` |
-| M14 | FR-42 | Zi Ying | Pass | 2026-11-26 | `99da84f` (main) | `M8_M14_host_tests_main.txt` |
-| M11 | FR-41, FR-42 | Zi Ying | Pass | 2026-11-26 | `633a942` (main) | `M11a_stale_heading.txt`, `M11b_manual_no_heading.txt` |
-| M12 | FR-42 | Zi Ying | Pass | 2026-11-26 | `633a942` (main) | `M12_timeout.txt` |
-| P1 (dry run) | FR-27, FR-29 | Jes | Pass (host tests) | 2026-11-26 | `7e16df7` (feature/goto-on-pico) | `P1_goto_host_tests.txt` |
-| V3 | FR-33 | Jeremy | Pass | 2026-11-24 | `02ef2fa` (loopback build) | `V3_uart_loopback/` |
-| V4 | FR-36 | Jeremy | Pass | 2026-11-06 | `6b2bcbb` (ESP32-LogiCam-Test) | `V4_camera_health/` |
-| V5 | FR-32 | Jeremy | Not run | | | S3 serial log to add |
-| C2 | FR-06, FR-08 | Jia Hui | Partial (rover) | 2026-10-30 | `1e57d7c` (JiaHui) | `C2_link_loss.txt` |
-| C3 | FR-07 | Jia Hui | Partial (fake rover) | 2026-11-27 | `031c901` (main) | `C3_dashboard_log.txt` |
-| C4 | FR-12 | Jia Hui | Pass | 2026-11-27 | `031c901` (main) | `C4_binary_host_tests.txt` |
-| C5 | FR-12 | Jia Hui | Pass (fake rover) | 2026-11-27 | `031c901` (main) | `C5_binary_capture_off.txt`, `C5_binary_capture_on.txt` |
-| C6 | FR-10 | Jia Hui | Pass (fake rover) | 2026-11-27 | `031c901` (main) | `C6_dashboard_log.txt` |
-| C7 | FR-13 | Jia Hui | Pass (rover) | 2026-10-30 | `1e57d7c` (JiaHui) | `C7_uart_packets.txt` |
-| C8 | FR-15 | Jia Hui | Pass | 2026-11-27 | `031c901` (main) | `C8_dashboard_log.txt` |
-| C9 | FR-11 | Jia Hui | Pass (fake rover) | 2026-11-27 | `031c901` (main) | `C9_stale_data.png`, `C9_dashboard_log.txt` |
+| ID | Req | Result | Date | Commit | Output |
+|---|---|---|---|---|---|
+| M8 | FR-40 | Pass | 2026-11-26 | `99da84f` (main) | `M8_M14_host_tests_main.txt` |
+| M14 | FR-42 | Pass | 2026-11-26 | `99da84f` (main) | `M8_M14_host_tests_main.txt` |
+| M11 | FR-41, FR-42 | Pass | 2026-11-26 | `633a942` (main) | `M11a_stale_heading.txt`, `M11b_manual_no_heading.txt` |
+| M12 | FR-42 | Pass | 2026-11-26 | `633a942` (main) | `M12_timeout.txt` |
+| P1 (dry run) | FR-27, FR-29 | Pass (host tests) | 2026-11-26 | `7e16df7` (feature/goto-on-pico) | `P1_goto_host_tests.txt` |
+| V3 | FR-33 | Pass | 2026-11-24 | `02ef2fa` (loopback build) | `V3_uart_loopback/` |
+| V4 | FR-36 | Pass | 2026-11-06 | `6b2bcbb` (ESP32-LogiCam-Test) | `V4_camera_health/` |
+| V5 | FR-32 | Not run | | | S3 serial log to add |
+| C2 | FR-06, FR-08 | Partial (rover) | 2026-10-30 | `1e57d7c` (dashboard branch) | `C2_link_loss.txt` |
+| C3 | FR-07 | Partial (fake rover) | 2026-11-27 | `031c901` (main) | `C3_dashboard_log.txt` |
+| C4 | FR-12 | Pass | 2026-11-27 | `031c901` (main) | `C4_binary_host_tests.txt` |
+| C5 | FR-12 | Pass (fake rover) | 2026-11-27 | `031c901` (main) | `C5_binary_capture_off.txt`, `C5_binary_capture_on.txt` |
+| C6 | FR-10 | Pass (fake rover) | 2026-11-27 | `031c901` (main) | `C6_dashboard_log.txt` |
+| C7 | FR-13 | Pass (rover) | 2026-10-30 | `1e57d7c` (dashboard branch) | `C7_uart_packets.txt` |
+| C8 | FR-15 | Pass | 2026-11-27 | `031c901` (main) | `C8_dashboard_log.txt` |
+| C9 | FR-11 | Pass (fake rover) | 2026-11-27 | `031c901` (main) | `C9_stale_data.png`, `C9_dashboard_log.txt` |
 
 ---
 
