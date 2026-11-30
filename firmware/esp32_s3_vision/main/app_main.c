@@ -538,7 +538,7 @@ loopback_task (void * arg)
 // detector reads that in place.
 // ---------------------------------------------------------------------
 #define BENCH_REPORT_FRAMES 30
-#define MARKER_MM 74.0f // measured side of the printed set
+#define MARKER_MM 73.0f // measured side of the printed set (73 x 73 mm)
 
 static void
 vision_task (void * p_arg)

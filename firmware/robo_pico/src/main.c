@@ -12,9 +12,11 @@
 #include "lwip/timeouts.h"
 #include "mission_control.h"
 #include "motor_driver.h"
+#include "motor_config.h"
 #include "motor_hw.h"
 #include "mqtt_publish_policy.h"
 #include "onboard_dfs.h"
+#include "speed_calibration.h"
 #include "onboard_drive.h"
 #include "pico/cyw43_arch.h"
 #include "pico/rand.h"
@@ -84,6 +86,9 @@ static uint32_t            g_heading_zero_ready_ms;
 static mission_t           g_mission;
 static target_selector_t   g_target_selector;
 static onboard_drive_t     g_onboard_drive;
+static speed_cal_t         g_speed_cal;
+static speed_cal_history_t g_speed_cal_history;
+static uint32_t            g_speed_cal_renewed_ms;
 static onboard_dfs_t       g_onboard_dfs;
 static rover_map_t         g_rover_map;
 static camera_map_t        g_camera_map;
@@ -465,11 +470,23 @@ service_onboard_drive (uint32_t now)
     if (b_was_active && !g_onboard_drive.active)
     {
         char reply[96];
-        snprintf(reply, sizeof(reply), "DFS_EVENT:%s",
-                 g_onboard_dfs.active &&
-                         strcmp(g_onboard_drive.result, "ARRIVED") == 0
-                     ? "NODE_ARRIVED"
-                     : g_onboard_drive.result);
+        if (g_onboard_dfs.active && g_onboard_dfs.navigating &&
+            strcmp(g_onboard_drive.result, "ARRIVED") == 0)
+        {
+            snprintf(reply, sizeof(reply), "NAV_EVENT:HOP_ARRIVED:%u%s",
+                     (unsigned) g_rover_map.current_node,
+                     g_onboard_drive.arrival_estimated ? ":ESTIMATED" : "");
+        }
+        else
+        {
+            snprintf(reply, sizeof(reply), "DFS_EVENT:%s",
+                     !g_onboard_dfs.active ||
+                             strcmp(g_onboard_drive.result, "ARRIVED") != 0
+                         ? g_onboard_drive.result
+                     : g_onboard_drive.arrival_estimated
+                         ? "NODE_ARRIVED_ESTIMATED"
+                         : "NODE_ARRIVED");
+        }
         mqtt_publish_status(reply);
         printf("[DFS] %s\n", reply);
         g_b_map_publish_requested = true;
@@ -526,7 +543,20 @@ service_onboard_dfs (uint32_t now)
 
     onboard_dfs_tick(&g_onboard_dfs, &g_mission, &g_rover_map, &g_onboard_drive,
                      &g_target_selector, &inputs, p_camera, now);
-    if (b_was_active && !g_onboard_dfs.active)
+    if (b_was_active && !g_onboard_dfs.active && g_onboard_dfs.navigating)
+    {
+        char event[96];
+        snprintf(event, sizeof(event), "NAV_EVENT:%s:%s",
+                 strcmp(g_onboard_dfs.detail, "NAV_ARRIVED") == 0 ? "ARRIVED"
+                                                                  : "STOPPED",
+                 strcmp(g_onboard_dfs.detail, "NAV_ARRIVED") == 0
+                     ? "DESTINATION_REACHED"
+                     : g_onboard_dfs.detail);
+        mqtt_publish_status(event);
+        printf("[NAV] %s\n", event);
+        g_b_map_publish_requested = true;
+    }
+    else if (b_was_active && !g_onboard_dfs.active)
     {
         if (strcmp(g_onboard_dfs.detail, "CANCELLED") != 0)
         {
@@ -540,9 +570,9 @@ service_onboard_dfs (uint32_t now)
         }
         g_b_map_publish_requested = true;
     }
-    static char     previous[384];
-    static char     payload[384];
-    static char     packet[400];
+    static char     previous[768];
+    static char     payload[768];
+    static char     packet[800];
     static uint32_t last;
     static uint32_t last_attempt;
     if (mqtt_is_connected() &&
@@ -686,6 +716,247 @@ invalid:
     return true;
 }
 
+/** @brief Parse 1..255 written as 1-3 decimal digits; 0 when invalid. */
+static unsigned
+parse_node_id (const char * p_digits)
+{
+    unsigned value  = 0;
+    size_t   length = strlen(p_digits);
+    if (length < 1u || length > 3u)
+    {
+        return 0;
+    }
+    for (size_t index = 0; index < length; ++index)
+    {
+        if (p_digits[index] < '0' || p_digits[index] > '9')
+        {
+            return 0;
+        }
+        value = value * 10u + (unsigned) (p_digits[index] - '0');
+    }
+    return value <= UINT8_MAX ? value : 0;
+}
+
+static speed_cal_inputs_t
+speed_cal_inputs (uint32_t now)
+{
+    onboard_drive_inputs_t drive = drive_inputs(now);
+    return (speed_cal_inputs_t){.front_mm           = drive.front_mm,
+                                .front_fault        = drive.front_fault,
+                                .sensor_received_ms = drive.sensor_received_ms,
+                                .safety_latched     = drive.safety_latched,
+                                .link_ok            = drive.link_ok,
+                                .motor_running =
+                                    motor_auto_status() == MOTOR_AUTO_RUNNING};
+}
+
+/**
+ * @brief SET_SPEED:<mm/s>[:<coast mm>] - the operator sets the timed-finish
+ * speed (and optionally the roll-on) by hand; used exactly until CAL_SPEED or
+ * a reboot.
+ */
+static void
+handle_set_speed_command (const char * p_args)
+{
+    char *        p_end  = NULL;
+    uint32_t      speed  = (uint32_t) strtoul(p_args, &p_end, 10);
+    uint32_t      coast  = g_onboard_drive.learned_coast_mm;
+    bool          b_good = p_end != p_args &&
+                  speed >= ONBOARD_DRIVE_MANUAL_SPEED_MIN_MM_S &&
+                  speed <= ONBOARD_DRIVE_MANUAL_SPEED_MAX_MM_S;
+    if (b_good && *p_end == ':')
+    {
+        const char * p_coast = p_end + 1;
+        coast                = (uint32_t) strtoul(p_coast, &p_end, 10);
+        b_good = p_end != p_coast && coast <= ONBOARD_DRIVE_MANUAL_COAST_MAX_MM;
+    }
+    if (!b_good || *p_end != '\0')
+    {
+        mqtt_publish_status("CAL_REFUSED:BAD_SPEED");
+        return;
+    }
+    if (g_onboard_dfs.active || g_onboard_drive.active || g_speed_cal.active)
+    {
+        mqtt_publish_status("CAL_REFUSED:STOP_DFS_FIRST");
+        return;
+    }
+    g_onboard_drive.learned_speed_mm_s = (uint16_t) speed;
+    g_onboard_drive.learned_coast_mm   = (uint16_t) coast;
+    g_onboard_drive.speed_calibrated   = true;
+    g_onboard_drive.speed_manual       = true;
+    char reply[48];
+    snprintf(reply, sizeof(reply), "CAL_ACK:MANUAL:%" PRIu32 ":%" PRIu32, speed,
+             coast);
+    mqtt_publish_status(reply);
+}
+
+/** @brief CAL_SPEED - drive at leg power toward a wall, measure with ToF. */
+static void
+handle_speed_cal_command (void)
+{
+    uint32_t now = to_ms_since_boot(get_absolute_time());
+    char     reply[96];
+    if (g_onboard_dfs.active || g_onboard_drive.active || g_speed_cal.active)
+    {
+        mqtt_publish_status("CAL_REFUSED:STOP_DFS_FIRST");
+        return;
+    }
+    if (g_mission.test_mode || g_b_heading_zero_pending ||
+        (motor_motion_state() != 0 && motor_motion_state() != 1))
+    {
+        mqtt_publish_status("CAL_REFUSED:STOP_FIRST");
+        return;
+    }
+    speed_cal_inputs_t inputs   = speed_cal_inputs(now);
+    const char *       p_reason = speed_cal_start(&g_speed_cal, &inputs, now);
+    if (!p_reason)
+    {
+        motor_error_t result = motor_auto_drive_leased(MC_AUTO_APPROACH_PCT,
+                                                       ONBOARD_DRIVE_LEASE_MS);
+        if (result != MOTOR_OK)
+        {
+            g_speed_cal.active = false;
+            p_reason = result == MOTOR_ERR_NO_HEADING ? "HEADING_UNAVAILABLE"
+                       : result == MOTOR_ERR_FRONT_BLOCKED ? "FRONT_BLOCKED"
+                                                           : "MOTOR_REFUSED";
+        }
+    }
+    if (p_reason)
+    {
+        snprintf(reply, sizeof(reply), "CAL_REFUSED:%s", p_reason);
+        mqtt_publish_status(reply);
+        return;
+    }
+    g_speed_cal_renewed_ms = now;
+    mqtt_publish_status("CAL_ACK:STARTED");
+}
+
+static void
+service_speed_cal (uint32_t now)
+{
+    if (!g_speed_cal.active)
+    {
+        return;
+    }
+    if (!g_speed_cal.coasting &&
+        (uint32_t) (now - g_speed_cal_renewed_ms) >= ONBOARD_DRIVE_REFRESH_MS)
+    {
+        (void) motor_auto_renew_lease(); // A lapse shows as MOTOR_STOPPED.
+        g_speed_cal_renewed_ms = now;
+    }
+    speed_cal_inputs_t inputs = speed_cal_inputs(now);
+    speed_cal_step_t   step   = speed_cal_tick(&g_speed_cal, &inputs, now);
+    if (step == SPEED_CAL_CONTINUE)
+    {
+        return;
+    }
+    motor_emergency_stop();
+    if (step == SPEED_CAL_STOP_MOTOR)
+    {
+        return; // Keep reading the ToF to measure the roll-on.
+    }
+    char reply[96];
+    if (step == SPEED_CAL_SUCCEEDED)
+    {
+        speed_cal_history_add(&g_speed_cal_history, g_speed_cal.speed_mm_s,
+                              g_speed_cal.coast_mm);
+        g_onboard_drive.learned_speed_mm_s =
+            speed_cal_history_speed(&g_speed_cal_history);
+        g_onboard_drive.learned_coast_mm =
+            speed_cal_history_coast(&g_speed_cal_history);
+        g_onboard_drive.speed_calibrated = true;
+        g_onboard_drive.speed_manual     = false;
+        snprintf(reply, sizeof(reply),
+                 "CAL_ACK:SPEED:%u:%" PRIu32 ":%u:%u:%u:%u:%u",
+                 (unsigned) g_speed_cal.speed_mm_s, g_speed_cal.window_ms,
+                 (unsigned) g_speed_cal.travel_mm,
+                 (unsigned) g_speed_cal.coast_mm, (unsigned) g_speed_cal.lag_ms,
+                 (unsigned) g_onboard_drive.learned_speed_mm_s,
+                 (unsigned) g_speed_cal_history.count);
+    }
+    else
+    {
+        snprintf(reply, sizeof(reply), "CAL_REFUSED:%s", g_speed_cal.p_result);
+    }
+    mqtt_publish_status(reply);
+    printf("[CAL] %s\n", reply);
+}
+
+/** @brief SET_CURRENT:<id> - re-localise onto a visited node, keep the map. */
+static void
+handle_set_current_command (const char * p_digits)
+{
+    unsigned node_id = parse_node_id(p_digits);
+    char     reply[96];
+    if (!node_id)
+    {
+        mqtt_publish_status("NAV_REFUSED:EXPECTED_SET_CURRENT_ID1_TO_255");
+        return;
+    }
+    if (motor_safety_is_latched() || g_b_heading_zero_pending ||
+        (motor_motion_state() != 0 && motor_motion_state() != 1))
+    {
+        mqtt_publish_status("NAV_REFUSED:STOP_AND_CLEAR_SAFETY_FIRST");
+        return;
+    }
+    const char * p_result = onboard_dfs_set_current(
+        &g_onboard_dfs, &g_mission, &g_rover_map, &g_onboard_drive,
+        &g_target_selector, (uint8_t) node_id,
+        to_ms_since_boot(get_absolute_time()));
+    if (strcmp(p_result, "ACCEPTED") == 0)
+    {
+        stop_mission_outputs(); // Only after acceptance: never stops a run.
+        snprintf(reply, sizeof(reply), "NAV_ACK:CURRENT_SET:%u", node_id);
+    }
+    else
+    {
+        snprintf(reply, sizeof(reply), "NAV_REFUSED:%s", p_result);
+    }
+    mqtt_publish_status(reply);
+    printf("[NAV] %s\n", reply);
+    report_mission(true);
+    g_b_map_publish_requested = true;
+}
+
+/** @brief NAVIGATE_TO:<id> - drive to a confirmed node over traversed links. */
+static void
+handle_navigate_command (const char * p_digits)
+{
+    unsigned goal = parse_node_id(p_digits);
+    if (!goal)
+    {
+        mqtt_publish_status("NAV_REFUSED:EXPECTED_NAVIGATE_TO_ID1_TO_255");
+        return;
+    }
+    service_target_selection(); // Validate the latest camera packet first.
+    uint32_t             now    = to_ms_since_boot(get_absolute_time());
+    onboard_dfs_inputs_t inputs = dfs_inputs(now);
+
+    const char * p_result = onboard_dfs_navigate(
+        &g_onboard_dfs, &g_mission, &g_rover_map, &g_onboard_drive,
+        &g_target_selector, &inputs, (uint8_t) goal, now);
+
+    char reply[320];
+    if (strcmp(p_result, "STARTED") == 0)
+    {
+        char route[4u * ROVER_MAP_CAPACITY + 1u];
+        onboard_dfs_format_route(&g_onboard_dfs, route, sizeof(route));
+        snprintf(reply, sizeof(reply), "NAV_ACK:STARTED:%u:%s", goal, route);
+    }
+    else if (strcmp(p_result, "ALREADY_THERE") == 0)
+    {
+        snprintf(reply, sizeof(reply), "NAV_ACK:ALREADY_THERE:%u", goal);
+    }
+    else
+    {
+        snprintf(reply, sizeof(reply), "NAV_REFUSED:%s", p_result);
+    }
+    mqtt_publish_status(reply);
+    printf("[NAV] %s\n", reply);
+    report_mission(true);
+    g_b_map_publish_requested = true;
+}
+
 static bool
 handle_mission_command (const char * p_command)
 {
@@ -725,6 +996,26 @@ handle_mission_command (const char * p_command)
         printf("[DFS] %s\n", reply);
         report_mission(true);
         g_b_map_publish_requested = true;
+        return true;
+    }
+    if (strncmp(p_command, "NAVIGATE_TO:", 12) == 0)
+    {
+        handle_navigate_command(p_command + 12);
+        return true;
+    }
+    if (strncmp(p_command, "SET_CURRENT:", 12) == 0)
+    {
+        handle_set_current_command(p_command + 12);
+        return true;
+    }
+    if (strcmp(p_command, "CAL_SPEED") == 0)
+    {
+        handle_speed_cal_command();
+        return true;
+    }
+    if (strncmp(p_command, "SET_SPEED:", 10) == 0)
+    {
+        handle_set_speed_command(p_command + 10);
         return true;
     }
     if (strcmp(p_command, "STOP_DFS") == 0)
@@ -1350,7 +1641,11 @@ main (void)
     sleep_ms(2000);
     mission_init(&g_mission, to_ms_since_boot(get_absolute_time()));
     target_selector_init(&g_target_selector);
+    g_onboard_drive.node_arrival_mm = ONBOARD_DRIVE_NODE_ARRIVAL_MM;
+    g_onboard_drive.align_lookback  = true;
     onboard_drive_init(&g_onboard_drive);
+    target_selector_set_max_target_range(
+        onboard_drive_one_node_max_range_mm(&g_onboard_drive));
     onboard_dfs_init(&g_onboard_dfs);
     rover_map_init(&g_rover_map, get_rand_64());
     report_mission(true);
@@ -1516,6 +1811,7 @@ main (void)
         service_onboard_dfs(now);
         service_target_selection();
         service_onboard_drive(now);
+        service_speed_cal(now);
         report_mission(false);
         service_camera_relay();
         service_map_publish();

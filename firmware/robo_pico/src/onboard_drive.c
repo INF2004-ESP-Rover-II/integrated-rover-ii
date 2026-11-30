@@ -19,11 +19,29 @@ _Static_assert(ONBOARD_DRIVE_ALIGNMENT_STEP_CDEG <=
 void
 onboard_drive_init (onboard_drive_t * p_drive)
 {
+    uint16_t learned  = p_drive->learned_speed_mm_s;
+    bool     disabled = p_drive->dr_disabled;
+    uint16_t arrival  = p_drive->node_arrival_mm;
+    uint16_t coast    = p_drive->learned_coast_mm;
+    bool     cal      = p_drive->speed_calibrated;
+    bool     lookback = p_drive->align_lookback;
+    bool     manual   = p_drive->speed_manual;
 
     *p_drive = (onboard_drive_t) {.result       = "NOT_STARTED",
                                   .input_reason = "NONE",
                                   .reference_arrival_mm =
                                       ONBOARD_DRIVE_REFERENCE_ARRIVAL_MM};
+    p_drive->learned_speed_mm_s = learned;
+    p_drive->dr_disabled        = disabled;
+    p_drive->node_arrival_mm    = arrival;
+    p_drive->learned_coast_mm   = coast;
+    p_drive->speed_calibrated   = cal;
+    p_drive->align_lookback     = lookback;
+    p_drive->speed_manual       = manual;
+    if (arrival)
+    {
+        p_drive->reference_arrival_mm = arrival;
+    }
 }
 
 static const char *
@@ -332,6 +350,9 @@ typedef struct
     const char *       return_value;
 } onboard_drive_start_context_t;
 
+static int32_t dr_travel_mm (const onboard_drive_t * p_drive);
+static void dr_observe (onboard_drive_t * p_drive, const mission_t * p_mission,
+                        const target_selector_t * p_selection, uint32_t now);
 static void begin_alignment (onboard_drive_t * p_drive, mission_t * p_mission,
                              target_selector_t * p_selection, uint32_t now);
 
@@ -443,7 +464,7 @@ onboard_drive_start_inputs (onboard_drive_t * p_drive, mission_t * p_mission,
         return true;
     }
 
-    p_context->prepared = (onboard_drive_t) {
+    p_context->prepared = (onboard_drive_t){
         .active               = true,
         .b_departure_pending  = !centred(p_selection->bearing_cdeg),
         .leg_id               = p_mission->leg.leg_id,
@@ -454,7 +475,16 @@ onboard_drive_start_inputs (onboard_drive_t * p_drive, mission_t * p_mission,
         .north_heading_deg    = p_context->north,
         .last_tick_ms         = now,
         .input_reason         = "NONE",
-        .reference_arrival_mm = ONBOARD_DRIVE_REFERENCE_ARRIVAL_MM};
+        .reference_arrival_mm = p_drive->node_arrival_mm
+                                    ? p_drive->node_arrival_mm
+                                    : ONBOARD_DRIVE_REFERENCE_ARRIVAL_MM,
+        .learned_speed_mm_s   = p_drive->learned_speed_mm_s,
+        .dr_disabled          = p_drive->dr_disabled,
+        .node_arrival_mm      = p_drive->node_arrival_mm,
+        .learned_coast_mm     = p_drive->learned_coast_mm,
+        .speed_calibrated     = p_drive->speed_calibrated,
+        .align_lookback       = p_drive->align_lookback,
+        .speed_manual         = p_drive->speed_manual};
 
     note_inputs(&p_context->prepared, p_selection, p_inputs, now);
     // Preserve the measured reference baseline while stationary alignment
@@ -502,6 +532,7 @@ onboard_drive_start_motion (onboard_drive_t * p_drive, mission_t * p_mission,
         return true;
     }
     *p_drive                 = p_context->prepared;
+    dr_observe(p_drive, p_mission, p_selection, now); // Start-pose ranges.
     p_mission->leg.direction = p_context->direction;
     p_mission->leg.target_x  = p_context->x_coordinate;
     p_mission->leg.target_y  = p_context->y_coordinate;
@@ -621,6 +652,7 @@ begin_input_wait (onboard_drive_t * p_drive, mission_t * p_mission,
         {
             from                       = LEG_REACQUIRING;
             p_drive->backup_stopped_ms = now;
+            p_drive->backup_total_ms += now - p_drive->backup_started_ms;
         }
         if (from == LEG_CORRECTING)
         {
@@ -800,6 +832,11 @@ static bool
 begin_reverse_search (onboard_drive_t * p_drive, mission_t * p_mission,
                       uint32_t now)
 {
+    if (p_drive->backup_total_ms >= ONBOARD_DRIVE_BACKUP_MAX_MS)
+    {
+        return recovery_failure(p_drive, p_mission, "BACKUP_LIMIT_REACHED",
+                                now);
+    }
     if (motor_auto_drive_leased(-ONBOARD_DRIVE_BACKUP_PCT,
                                 ONBOARD_DRIVE_LEASE_MS) != MOTOR_OK)
     {
@@ -828,6 +865,49 @@ typedef struct
 } adopt_mapped_reference_context_t;
 
 /** @brief Execute the prepare stage of adopt_mapped_reference. */
+static int32_t floor_mm (uint32_t range_mm);
+
+/** @brief Range a marker `cells` nodes past the target reads on arrival. */
+uint16_t
+onboard_drive_arrival_range_mm (const onboard_drive_t * p_drive, uint32_t cells)
+{
+    if (!p_drive->node_arrival_mm)
+    {
+        return (uint16_t) (cells * ONBOARD_DRIVE_REFERENCE_ARRIVAL_MM);
+    }
+    if (cells == 1u)
+    {
+        return p_drive->node_arrival_mm; // The measured value itself.
+    }
+    // Lens offset ahead of the rover centre, from the measured one-node range.
+    float height = (float) ONBOARD_DRIVE_CAMERA_HEIGHT_MM;
+    float lens   = (float) ONBOARD_DRIVE_MARKER_SPACING_MM -
+                 (float) floor_mm(p_drive->node_arrival_mm);
+    float floor_distance =
+        (float) cells * (float) ONBOARD_DRIVE_MARKER_SPACING_MM - lens;
+    float range = sqrtf(floor_distance * floor_distance + height * height);
+    return range > 65535.0f ? UINT16_MAX : (uint16_t) (range + 0.5f);
+}
+
+uint16_t
+onboard_drive_one_node_max_range_mm (const onboard_drive_t * p_drive)
+{
+    if (!p_drive->node_arrival_mm)
+    {
+        return 0u;
+    }
+    // 1.75 nodes: off-centre arrivals have made one-node markers read up to
+    // ~720 mm, while two-node markers have never read under ~1000 mm.
+    float height = (float) ONBOARD_DRIVE_CAMERA_HEIGHT_MM;
+    float lens   = (float) ONBOARD_DRIVE_MARKER_SPACING_MM -
+                 (float) floor_mm(p_drive->node_arrival_mm);
+    float floor_distance =
+        1.75f * (float) ONBOARD_DRIVE_MARKER_SPACING_MM - lens;
+    return (
+        uint16_t) (sqrtf(floor_distance * floor_distance + height * height) +
+                   0.5f);
+}
+
 static bool
 adopt_mapped_reference_prepare (onboard_drive_t *                  p_drive,
                                 const onboard_drive_inputs_t *     p_inputs,
@@ -935,7 +1015,7 @@ adopt_mapped_reference_inputs (onboard_drive_t * p_drive, mission_t * p_mission,
         }
 
         p_drive->reference_arrival_mm =
-            (uint16_t) (along * ONBOARD_DRIVE_REFERENCE_ARRIVAL_MM);
+            onboard_drive_arrival_range_mm(p_drive, (uint32_t) along);
 
         p_mission->leg.arrival_reference_node = p_marker->id;
         p_drive->reference_id                 = p_marker->id;
@@ -1015,6 +1095,7 @@ finish_backup (onboard_drive_t * p_drive, mission_t * p_mission,
 {
     motor_emergency_stop();
     mission_reference_phase(p_mission, LEG_REACQUIRING, now);
+    p_drive->backup_total_ms += now - p_drive->backup_started_ms;
     p_drive->backup_stopped_ms   = now;
     p_drive->recovery_frames     = 0;
     p_drive->verification_frames = 0;
@@ -1091,6 +1172,14 @@ recover_reference_inputs (onboard_drive_t * p_drive, mission_t * p_mission,
             note_recovery_landmark(p_drive, p_map, &mk);
             finish_backup(p_drive, p_mission, p_selection, now);
             p_context->return_value = true;
+            return true;
+        }
+        if (p_drive->backup_total_ms + (now - p_drive->backup_started_ms) >=
+            ONBOARD_DRIVE_BACKUP_MAX_MS)
+        {
+            p_drive->backup_total_ms = ONBOARD_DRIVE_BACKUP_MAX_MS;
+            p_context->return_value  = recovery_failure(
+                p_drive, p_mission, "BACKUP_LIMIT_REACHED", now);
             return true;
         }
         if (motor_auto_status() != MOTOR_AUTO_RUNNING)
@@ -1752,6 +1841,39 @@ begin_alignment (onboard_drive_t * p_drive, mission_t * p_mission,
     p_selection->allow_late_reference = false;
 }
 
+/** @brief Aligning on the node lost its marker: turn back once, else return
+ * the leg to DFS without moving off the node or pausing the mission. */
+static bool
+alignment_look_back (onboard_drive_t * p_drive, mission_t * p_mission,
+                     uint32_t now)
+{
+    if (p_drive->alignment_seen_valid && !p_drive->alignment_lookback_done)
+    {
+        int heading = (int) lroundf(fmodf(
+                          p_drive->alignment_seen_motor_deg + 720.0f, 360.0f)) %
+                      360;
+        p_drive->alignment_lookback_done = true;
+        p_drive->alignment_wait_ms       = 0;
+        p_drive->alignment_frames        = 0;
+        if (motor_auto_rotate_leased(heading, ONBOARD_DRIVE_LEASE_MS) ==
+            MOTOR_OK)
+        {
+            p_drive->alignment_rotating = true;
+            p_drive->last_refresh_ms    = now;
+            p_drive->result             = "LOOKING_BACK_FOR_TARGET";
+            return true;
+        }
+    }
+    motor_emergency_stop();
+    mission_clear_leg(p_mission, now);
+    p_drive->active   = false;
+    p_drive->aligning = p_drive->alignment_rotating = false;
+    p_drive->leg_returned                           = true;
+    p_drive->input_reason = "TARGET_LOST_WHILE_ALIGNING";
+    p_drive->result       = "TARGET_LOST_AT_NODE";
+    return true;
+}
+
 /** @brief Recover a missing alignment target using the same locked journey. */
 static bool
 begin_alignment_reverse (onboard_drive_t * p_drive, mission_t * p_mission,
@@ -1836,6 +1958,15 @@ alignment_tick_prepare (onboard_drive_t * p_drive, mission_t * p_mission,
         b_reference ? p_selection->reference_available : p_selection->available;
     p_context->bearing_cdeg = b_reference ? p_selection->reference_bearing_cdeg
                                           : p_selection->bearing_cdeg;
+    if (p_context->b_marker_available && !p_drive->alignment_rotating &&
+        isfinite(p_inputs->heading_deg) &&
+        isfinite(p_inputs->heading_offset_deg))
+    {
+        // Remember where the marker was last in view, for a look back.
+        p_drive->alignment_seen_motor_deg =
+            p_inputs->heading_deg - p_inputs->heading_offset_deg;
+        p_drive->alignment_seen_valid = true;
+    }
     if (!p_context->p_problem && !p_context->b_marker_available)
     {
         p_context->p_problem = b_reference ? "REFERENCE_ALIGNMENT_MARKER_LOST"
@@ -1892,6 +2023,29 @@ alignment_tick_inputs (onboard_drive_t * p_drive, mission_t * p_mission,
                         "REFERENCE_ALIGNMENT_MARKER_LOST") == 0 ||
                  strcmp(p_context->p_problem, "CAMERA_NO_MARKERS") == 0))
             {
+                if (p_drive->align_lookback && p_drive->b_departure_pending)
+                {
+                    // Still on the node: reversing would only move away from
+                    // a far marker. Look back where it was, then let DFS
+                    // rescan from the same node.
+                    p_context->return_value =
+                        alignment_look_back(p_drive, p_mission, now);
+                    return true;
+                }
+                if (!p_drive->b_departure_pending && !p_drive->dr_disabled &&
+                    dr_travel_mm(p_drive) >= ONBOARD_DRIVE_ARRIVAL_STOP_MM &&
+                    mission_alignment_phase(p_mission, false, now))
+                {
+                    // Mid-leg with a usable estimate: drop the turn and
+                    // carry on with the timed finish instead of reversing.
+                    p_drive->aligning = p_drive->alignment_rotating = false;
+                    p_drive->alignment_frames                       = 0;
+                    p_drive->dr_active = p_drive->dr_used = true;
+                    p_drive->input_reason                 = "NONE";
+                    p_drive->result                       = "DEAD_RECKONING";
+                    p_context->return_value               = true;
+                    return true;
+                }
                 p_context->return_value = begin_alignment_reverse(
                     p_drive, p_mission, p_selection, now);
                 return true;
@@ -2454,6 +2608,358 @@ begin_correction (onboard_drive_t * p_drive, mission_t * p_mission,
         speed > 0 ? "CORRECTING_SHORT_ARRIVAL" : "CORRECTING_OVERSHOOT";
 }
 
+// ---- Dead-reckoned finish ------------------------------------------------
+// Ranges are camera-to-marker 3D distances. Convert to floor distance so
+// progress along the floor can be compared between markers.
+static int32_t
+floor_mm (uint32_t range_mm)
+{
+    float range  = (float) range_mm;
+    float height = (float) ONBOARD_DRIVE_CAMERA_HEIGHT_MM;
+    return range > height ? (int32_t) sqrtf(range * range - height * height)
+                          : 0;
+}
+
+static bool
+dr_reference_seen (const onboard_drive_t * p_drive, const mission_t * p_mission,
+                   const target_selector_t * p_selection)
+{
+    return p_selection->reference_available &&
+           p_mission->leg.arrival_reference_node &&
+           p_selection->reference_marker ==
+               p_mission->leg.arrival_reference_node &&
+           p_drive->reference_model_valid;
+}
+
+/** @brief Floor distance from the start pose to the arrival pose, or -1.
+ *
+ * Markers are a fixed ONBOARD_DRIVE_MARKER_SPACING_MM apart, so a leg is that
+ * long from a centred start. The start-pose ranges only correct for where the
+ * rover actually stopped last time, and only by up to
+ * ONBOARD_DRIVE_DR_MAX_CORRECTION_MM; a larger correction is treated as a bad
+ * reading and ignored.
+ */
+static int32_t
+dr_travel_mm (const onboard_drive_t * p_drive)
+{
+    int32_t correction = 0;
+    if (p_drive->dr_target_origin_mm)
+    {
+        correction = floor_mm(p_drive->dr_target_origin_mm) -
+                     floor_mm(p_drive->reference_arrival_mm);
+    }
+    else if (p_drive->dr_ref_origin_mm)
+    {
+        correction = floor_mm(p_drive->dr_ref_origin_mm) -
+                     floor_mm(onboard_drive_arrival_range_mm(p_drive, 2u));
+    }
+    else
+    {
+        return -1;
+    }
+    if (correction < -ONBOARD_DRIVE_DR_MAX_CORRECTION_MM ||
+        correction > ONBOARD_DRIVE_DR_MAX_CORRECTION_MM)
+    {
+        correction = 0;
+    }
+    return ONBOARD_DRIVE_MARKER_SPACING_MM + correction;
+}
+
+/** @brief Record start ranges and later progress from each new image. */
+static void
+dr_observe (onboard_drive_t * p_drive, const mission_t * p_mission,
+            const target_selector_t * p_selection, uint32_t now)
+{
+    if (!p_selection->sample_generation ||
+        p_selection->sample_generation == p_drive->dr_obs_generation ||
+        p_selection->leg_id != p_drive->leg_id ||
+        p_selection->marker != p_mission->leg.next_target_node)
+    {
+        return;
+    }
+    p_drive->dr_obs_generation = p_selection->sample_generation;
+
+    uint32_t image_ms =
+        p_selection->sample_received_ms - p_selection->sample_age_ms;
+    bool     b_moving = p_drive->dr_was_moving;
+    uint32_t lag   = now - image_ms;
+    uint32_t at    = p_drive->b_departure_pending || p_drive->driving_ms <= lag
+                         ? 0u
+                         : p_drive->driving_ms - lag;
+    bool     b_ref = dr_reference_seen(p_drive, p_mission, p_selection);
+
+    if (!at)
+    {
+        // Taken before the rover moved: this is the start pose.
+        if (p_selection->available)
+        {
+            p_drive->dr_target_origin_mm = p_selection->range_mm;
+        }
+        if (b_ref)
+        {
+            p_drive->dr_ref_origin_mm = p_selection->reference_range_mm;
+        }
+        return;
+    }
+    // Progress only from images taken while driving: a reading from while the
+    // rover was stopped or rolling to a stop adds distance without driving
+    // time and would inflate the speed.
+    if (!b_moving || (int32_t) (image_ms - p_drive->dr_moving_since_ms) < 0)
+    {
+        return;
+    }
+    int32_t progress = -1;
+    if (p_selection->available && p_drive->dr_target_origin_mm)
+    {
+        progress = floor_mm(p_drive->dr_target_origin_mm) -
+                   floor_mm(p_selection->range_mm);
+    }
+    else if (b_ref && p_drive->dr_ref_origin_mm)
+    {
+        progress = floor_mm(p_drive->dr_ref_origin_mm) -
+                   floor_mm(p_selection->reference_range_mm);
+    }
+    if (progress >= 0 && at >= p_drive->dr_obs_drive_ms)
+    {
+        p_drive->dr_obs_progress_mm = progress;
+        p_drive->dr_obs_drive_ms    = at;
+    }
+}
+
+static uint16_t
+dr_clamp_speed (uint32_t speed)
+{
+    if (speed < ONBOARD_DRIVE_DR_MIN_SPEED_MM_S)
+    {
+        speed = ONBOARD_DRIVE_DR_MIN_SPEED_MM_S;
+    }
+    if (speed > ONBOARD_DRIVE_DR_MAX_SPEED_MM_S)
+    {
+        speed = ONBOARD_DRIVE_DR_MAX_SPEED_MM_S;
+    }
+    return (uint16_t) speed;
+}
+
+/** @brief Speed measured on this leg if there is enough data, else 0. */
+static uint16_t
+dr_measured_speed (const onboard_drive_t * p_drive)
+{
+    if (p_drive->dr_obs_drive_ms < ONBOARD_DRIVE_DR_MEASURE_MIN_MS ||
+        p_drive->dr_obs_progress_mm < ONBOARD_DRIVE_DR_MEASURE_MIN_MM)
+    {
+        return 0u;
+    }
+    return dr_clamp_speed((uint32_t) p_drive->dr_obs_progress_mm * 1000u /
+                          p_drive->dr_obs_drive_ms);
+}
+
+static uint16_t
+dr_speed (const onboard_drive_t * p_drive)
+{
+    uint16_t measured = dr_measured_speed(p_drive);
+    uint16_t base     = p_drive->learned_speed_mm_s
+                            ? p_drive->learned_speed_mm_s
+                            : ONBOARD_DRIVE_DR_DEFAULT_SPEED_MM_S;
+    if (p_drive->speed_manual && p_drive->learned_speed_mm_s)
+    {
+        return base; // The operator's value is used as is.
+    }
+    if (measured && p_drive->speed_calibrated)
+    {
+        // The calibrated speed is trusted; a leg measurement only refines it.
+        uint32_t low =
+            (uint32_t) base * (100u - ONBOARD_DRIVE_DR_SPEED_TRUST_PCT) / 100u;
+        uint32_t high =
+            (uint32_t) base * (100u + ONBOARD_DRIVE_DR_SPEED_TRUST_PCT) / 100u;
+        return measured >= low && measured <= high ? measured : base;
+    }
+    return measured ? measured : base;
+}
+
+static int32_t
+dr_remaining_mm (onboard_drive_t * p_drive)
+{
+    uint32_t driven        = p_drive->driving_ms;
+    uint32_t seen          = p_drive->dr_obs_drive_ms;
+    uint32_t since         = driven > seen ? driven - seen : 0u;
+    p_drive->dr_speed_mm_s = dr_speed(p_drive);
+    return dr_travel_mm(p_drive) - p_drive->dr_obs_progress_mm -
+           (int32_t) ((uint32_t) p_drive->dr_speed_mm_s * since / 1000u);
+}
+
+static void
+dr_learn_speed (onboard_drive_t * p_drive)
+{
+    uint16_t measured = dr_measured_speed(p_drive);
+    if (measured && !p_drive->speed_calibrated)
+    {
+        p_drive->learned_speed_mm_s =
+            measured; // Calibration is never replaced.
+    }
+}
+
+/** @brief Switch to the timed finish instead of stopping, when possible. */
+static bool
+dr_begin (onboard_drive_t * p_drive, mission_t * p_mission)
+{
+    int32_t travel = dr_travel_mm(p_drive);
+    if (p_drive->dr_disabled || p_drive->dr_active || p_drive->dr_arrival ||
+        p_mission->leg.phase != LEG_APPROACHING ||
+        p_drive->b_departure_pending || p_drive->reference_recovery ||
+        p_drive->search_active || p_drive->aligning ||
+        travel < ONBOARD_DRIVE_ARRIVAL_STOP_MM)
+    {
+        return false;
+    }
+    p_drive->dr_active      = true;
+    p_drive->dr_used        = true;
+    p_drive->remaining_mm   = dr_remaining_mm(p_drive);
+    p_drive->estimate_valid = true;
+    p_drive->input_reason   = "NONE";
+    p_drive->result         = "DEAD_RECKONING";
+    return true;
+}
+
+/** @brief Keep the timed approach moving; brake when the estimate runs out. */
+static bool
+dr_drive_tick (onboard_drive_t * p_drive, mission_t * p_mission,
+               const target_selector_t * p_selection, uint32_t now)
+{
+    if (dr_reference_seen(p_drive, p_mission, p_selection) &&
+        centred(p_selection->reference_bearing_cdeg))
+    {
+        p_drive->dr_active = false; // Real arrival evidence is back.
+        return false;
+    }
+    // A slow rover needs longer than the 3 s camera-tracked limit for one
+    // leg: allow 1.5x the expected time plus 0.5 s, never less than 3 s.
+    uint32_t limit =
+        (uint32_t) dr_travel_mm(p_drive) * 1500u / dr_speed(p_drive) + 500u;
+    if (limit < ONBOARD_DRIVE_MAX_MS)
+    {
+        limit = ONBOARD_DRIVE_MAX_MS;
+    }
+    if (p_drive->driving_ms >= limit)
+    {
+        onboard_drive_stop(p_drive, p_mission, MISSION_REASON_DRIVE_TIMEOUT,
+                           "DRIVE_TIME_LIMIT", now);
+        return true;
+    }
+    p_drive->remaining_mm   = dr_remaining_mm(p_drive);
+    p_drive->estimate_valid = true;
+    p_drive->input_reason   = "NONE";
+    // Cut the motors early by the measured roll-on so the rover stops on
+    // the node rather than past it.
+    int32_t stop_at = ONBOARD_DRIVE_ARRIVAL_STOP_MM;
+    if (p_drive->learned_coast_mm > stop_at &&
+        p_drive->learned_coast_mm <= ONBOARD_DRIVE_DR_MAX_COAST_MM)
+    {
+        stop_at = p_drive->learned_coast_mm;
+    }
+    if (p_drive->remaining_mm <= stop_at)
+    {
+        motor_emergency_stop();
+        if (!mission_arrival_phase(p_mission, LEG_BRAKING, now))
+        {
+            return recovery_failure(p_drive, p_mission,
+                                    "ESTIMATED_ARRIVAL_STATE_INVALID", now);
+        }
+        dr_learn_speed(p_drive);
+        p_drive->dr_active  = false;
+        p_drive->dr_arrival = true;
+        p_drive->braked_ms  = now;
+        p_drive->result     = "BRAKING_FOR_ESTIMATED_ARRIVAL";
+        return true;
+    }
+    if (motor_auto_status() != MOTOR_AUTO_RUNNING)
+    {
+        if (motor_auto_drive_leased(MC_AUTO_APPROACH_PCT,
+                                    ONBOARD_DRIVE_LEASE_MS) != MOTOR_OK)
+        {
+            onboard_drive_stop(p_drive, p_mission, MISSION_REASON_MOTOR_STOPPED,
+                               "MOTOR_REFUSED", now);
+            return true;
+        }
+        p_drive->last_refresh_ms = now;
+    }
+    else if ((uint32_t) (now - p_drive->last_refresh_ms) >=
+             ONBOARD_DRIVE_REFRESH_MS)
+    {
+        if (!motor_auto_renew_lease())
+        {
+            begin_input_wait(p_drive, p_mission, "DRIVE_LEASE_EXPIRED", now);
+            return true;
+        }
+        p_drive->last_refresh_ms = now;
+    }
+    p_drive->result = "DEAD_RECKONING";
+    return true;
+}
+
+/** @brief Stopped on an estimate: prefer the reference, else commit it. */
+static bool
+dr_arrival_tick (onboard_drive_t * p_drive, mission_t * p_mission,
+                 rover_map_t * p_map, const target_selector_t * p_selection,
+                 uint32_t now)
+{
+    p_drive->remaining_mm   = 0;
+    p_drive->estimate_valid = true;
+    if ((uint32_t) (now - p_drive->braked_ms) < ONBOARD_DRIVE_SETTLE_MS)
+    {
+        return true;
+    }
+    if (p_mission->leg.phase == LEG_BRAKING)
+    {
+        mission_arrival_phase(p_mission, LEG_VERIFYING, now);
+        p_drive->dr_confirm_started_ms = now;
+    }
+    uint32_t image_ms =
+        p_selection->sample_received_ms - p_selection->sample_age_ms;
+    if (dr_reference_seen(p_drive, p_mission, p_selection) &&
+        (int32_t) (image_ms - (p_drive->braked_ms + ONBOARD_DRIVE_SETTLE_MS)) >=
+            0)
+    {
+        // A post-stop reference sighting: use the normal 600 mm check.
+        p_drive->dr_arrival             = false;
+        p_drive->verification_frames    = 0;
+        p_drive->last_verify_generation = 0;
+        return false;
+    }
+    if ((uint32_t) (now - p_drive->dr_confirm_started_ms) <
+        ONBOARD_DRIVE_DR_CONFIRM_MS)
+    {
+        p_drive->result = "CONFIRMING_ESTIMATED_ARRIVAL";
+        return true;
+    }
+    if (commit_arrival(p_drive, p_mission, p_map, false, now))
+    {
+        p_drive->arrival_estimated = true;
+    }
+    return true;
+}
+
+/** @brief Returns true while the timed finish owns this tick. */
+static bool
+dr_tick (onboard_drive_t * p_drive, mission_t * p_mission, rover_map_t * p_map,
+         const target_selector_t * p_selection, uint32_t now)
+{
+    if (p_mission->leg.phase == LEG_OBSTACLE_VERIFYING)
+    {
+        p_drive->dr_active = p_drive->dr_arrival = false;
+        return false;
+    }
+    if (p_drive->dr_active && p_mission->leg.phase == LEG_APPROACHING)
+    {
+        return dr_drive_tick(p_drive, p_mission, p_selection, now);
+    }
+    if (p_drive->dr_arrival && (p_mission->leg.phase == LEG_BRAKING ||
+                                p_mission->leg.phase == LEG_VERIFYING))
+    {
+        return dr_arrival_tick(p_drive, p_mission, p_map, p_selection, now);
+    }
+    return false;
+}
+
 typedef struct
 {
     uint32_t     elapsed;
@@ -2752,6 +3258,8 @@ onboard_drive_tick_tracking (onboard_drive_t * p_drive, mission_t * p_mission,
             p_drive->correcting          = false;
             p_drive->using_obstacle      = true;
             p_drive->using_reference     = false;
+            p_drive->dr_active           = false;
+            p_drive->dr_arrival          = false;
             p_drive->search_active       = false;
             p_drive->reference_recovery  = false;
             p_drive->braked_ms           = now;
@@ -2762,6 +3270,29 @@ onboard_drive_tick_tracking (onboard_drive_t * p_drive, mission_t * p_mission,
         p_context->p_problem = NULL;
     }
     return false;
+}
+
+/** @brief On the timed finish, keep driving past a slightly off-angle marker:
+ * heading hold keeps the rover straight, and stopping to turn on a brief
+ * sighting is how markers get lost mid-leg. */
+static bool
+dr_tolerates_bearing (const onboard_drive_t *   p_drive,
+                      const target_selector_t * p_selection)
+{
+    if (!p_drive->dr_active)
+    {
+        return false;
+    }
+    bool b_target_ok =
+        !p_selection->available ||
+        (p_selection->bearing_cdeg >= -ONBOARD_DRIVE_DR_ALIGN_MAX_CDEG &&
+         p_selection->bearing_cdeg <= ONBOARD_DRIVE_DR_ALIGN_MAX_CDEG);
+    bool b_reference_ok = !p_selection->reference_available ||
+                          (p_selection->reference_bearing_cdeg >=
+                               -ONBOARD_DRIVE_DR_ALIGN_MAX_CDEG &&
+                           p_selection->reference_bearing_cdeg <=
+                               ONBOARD_DRIVE_DR_ALIGN_MAX_CDEG);
+    return b_target_ok && b_reference_ok;
 }
 
 /** @brief Execute the reference stage of onboard_drive_tick. */
@@ -2787,6 +3318,7 @@ onboard_drive_tick_reference (onboard_drive_t * p_drive, mission_t * p_mission,
 
     p_context->b_search_reference_ready = false;
     if (!p_context->p_problem && !p_drive->reference_recovery &&
+        !dr_tolerates_bearing(p_drive, p_selection) &&
         !input_problem(p_selection, p_inputs, now) &&
         p_selection->leg_id == p_drive->leg_id &&
         p_selection->marker == p_mission->leg.next_target_node &&
@@ -2828,6 +3360,12 @@ onboard_drive_tick_arrival (onboard_drive_t * p_drive, mission_t * p_mission,
                             onboard_drive_tick_context_t * p_context)
 {
 
+    dr_observe(p_drive, p_mission, p_selection, now);
+    if (!p_context->p_problem &&
+        dr_tick(p_drive, p_mission, p_map, p_selection, now))
+    {
+        return true;
+    }
     if (!p_context->p_problem && !p_drive->search_active &&
         !p_drive->reference_model_valid && !p_selection->available &&
         p_drive->last_target_range_mm &&
@@ -2835,6 +3373,10 @@ onboard_drive_tick_arrival (onboard_drive_t * p_drive, mission_t * p_mission,
          p_mission->leg.phase == LEG_HOLDING) &&
         !search_camera_problem(p_inputs))
     {
+        if (dr_begin(p_drive, p_mission))
+        {
+            return true;
+        }
         if (!start_search(p_drive, p_mission, p_selection, now))
         {
             return true;
@@ -2854,6 +3396,10 @@ onboard_drive_tick_arrival (onboard_drive_t * p_drive, mission_t * p_mission,
         (reference_absent(p_inputs) ||
          tracking_markers_missing(p_selection, p_inputs)))
     {
+        if (dr_begin(p_drive, p_mission))
+        {
+            return true;
+        }
         begin_marker_recovery(p_drive, p_mission, p_selection, now);
         if (!p_drive->active)
         {
@@ -2891,6 +3437,14 @@ onboard_drive_tick_recovery (onboard_drive_t * p_drive, mission_t * p_mission,
          !strcmp(p_context->p_problem, "REFERENCE_NOT_ALIGNED")))
     {
         begin_alignment(p_drive, p_mission, p_selection, now);
+        return true;
+    }
+    if (p_context->p_problem && live_camera_view(p_inputs) &&
+        (!strcmp(p_context->p_problem, "TRACKING_MARKERS_MISSING") ||
+         !strcmp(p_context->p_problem, "REFERENCE_BASELINE_UNAVAILABLE") ||
+         !strcmp(p_context->p_problem, "CAMERA_NO_MARKERS")) &&
+        dr_begin(p_drive, p_mission))
+    {
         return true;
     }
     if (p_context->p_problem && live_camera_view(p_inputs) &&
@@ -3042,6 +3596,7 @@ onboard_drive_tick_dispatch (onboard_drive_t * p_drive, mission_t * p_mission,
         {
             return true;
         }
+        dr_learn_speed(p_drive);
         commit_arrival(p_drive, p_mission, p_map, false, now);
         return true;
     }
@@ -3076,7 +3631,8 @@ onboard_drive_tick_settle (onboard_drive_t * p_drive, mission_t * p_mission,
         recovery_failure(p_drive, p_mission, "REFERENCE_SEARCH_LIMIT", now);
         return true;
     }
-    if (!p_drive->search_used && p_drive->driving_ms >= ONBOARD_DRIVE_MAX_MS)
+    if (!p_drive->search_used && !p_drive->dr_used &&
+        p_drive->driving_ms >= ONBOARD_DRIVE_MAX_MS)
     {
         onboard_drive_stop(p_drive, p_mission, MISSION_REASON_DRIVE_TIMEOUT,
                            "DRIVE_TIME_LIMIT", now);
@@ -3214,6 +3770,15 @@ onboard_drive_tick (onboard_drive_t * p_drive, mission_t * p_mission,
                     rover_map_t * p_map, target_selector_t * p_selection,
                     const onboard_drive_inputs_t * p_inputs, uint32_t now)
 {
+    bool b_moving = p_drive->active &&
+                    p_mission->leg.phase == LEG_APPROACHING &&
+                    !p_drive->b_departure_pending && !p_drive->camera_waiting &&
+                    !p_drive->input_waiting;
+    if (b_moving && !p_drive->dr_was_moving)
+    {
+        p_drive->dr_moving_since_ms = now; // Motion (re)started.
+    }
+    p_drive->dr_was_moving = b_moving;
     onboard_drive_tick_stages(p_drive, p_mission, p_map, p_selection, p_inputs,
                               now);
     if (p_drive->active && p_drive->b_departure_pending &&
@@ -3266,13 +3831,16 @@ onboard_drive_format (const onboard_drive_t * p_drive,
         "\"search_driving_ms\":%" PRIu32
         ",\"last_target_range_mm\":%u,\"reference_arrival_mm\":%u,"
         "\"verification_goal\":%u,"
-        "\"recovery_marker_id\":%u,\"recovery_marker_mapped\":%s}",
+        "\"recovery_marker_id\":%u,\"recovery_marker_mapped\":%s,"
+        "\"dr_speed_mm_s\":%u,\"arrival_estimated\":%s,"
+        "\"learned_speed_mm_s\":%u,\"learned_coast_mm\":%u}",
         (uint32_t) p_drive->leg_id, p_drive->active ? "true" : "false",
         travel_leg_phase_name(p_mission->leg.phase),
-        !p_drive->estimate_valid   ? "NONE"
-        : p_drive->using_obstacle  ? "OBSTACLE"
-        : p_drive->using_reference ? "REFERENCE"
-                                   : "TARGET",
+        !p_drive->estimate_valid                    ? "NONE"
+        : p_drive->dr_active || p_drive->dr_arrival ? "ESTIMATE"
+        : p_drive->using_obstacle                   ? "OBSTACLE"
+        : p_drive->using_reference                  ? "REFERENCE"
+                                                    : "TARGET",
         remaining, (int32_t) p_drive->reference_progress_mm,
         p_drive->reference_model_valid ? "true" : "false",
         (unsigned) p_drive->verification_frames, p_drive->result,
@@ -3290,7 +3858,11 @@ onboard_drive_format (const onboard_drive_t * p_drive,
             ? (unsigned) ONBOARD_DRIVE_OBSTACLE_CONFIRM_FRAMES
             : (unsigned) ONBOARD_DRIVE_VERIFY_FRAMES,
         (unsigned) p_drive->recovery_marker_id,
-        p_drive->recovery_marker_mapped ? "true" : "false");
+        p_drive->recovery_marker_mapped ? "true" : "false",
+        (unsigned) p_drive->dr_speed_mm_s,
+        p_drive->arrival_estimated ? "true" : "false",
+        (unsigned) p_drive->learned_speed_mm_s,
+        (unsigned) p_drive->learned_coast_mm);
 
     if (length < 0 || (size_t) length >= capacity)
     {
