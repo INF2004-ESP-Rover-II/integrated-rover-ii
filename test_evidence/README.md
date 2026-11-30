@@ -1,27 +1,47 @@
-# Rover II: tests without a video
+# Rover II: test evidence
 
-These tests are checked with code and output, not a video, as the prof said on 26 Nov: "if your test case is just a function... you don't need a video at all. Show me the code for the test case, this is the evidence." The IDs match **Rover II test cases and results**. The videos are listed in `Rover_II_Test_Videos.md`.
+Evidence for every test in **Rover II test cases and results** (the IDs match). Each test has either a video or code and output, as the prof said on 26 Nov: a video only when it is needed to show how the test was done, and "if your test case is just a function... you don't need a video at all. Show me the code for the test case, this is the evidence."
 
-Each test shows the code that does the test, how to run it, and the output. The output files are in this folder.
+- **Videos:** each has captions saying what is happening and which test it shows. They are on Google Drive, one link per video, and anyone with the link can view. All of them are in the [Rover II test videos](https://drive.google.com/drive/folders/1N8neddRv_kk7OudSDXdREQXsAOj5M9pB) folder.
+- **Code and output:** the sections below show the code that does each test, how to run it, and the output. The output files are in this folder.
+- **Demo clip:** E1, V2, C1 and P1 (the full DFS run, a marker arrival, Stop and a go-to) are shown in the demo clip.
 
-| ID | Req | Result | Date | Commit | Output |
-|---|---|---|---|---|---|
-| M8 | FR-40 | Pass | 2026-11-26 | `99da84f` (main) | `M8_M14_host_tests_main.txt` |
-| M14 | FR-42 | Pass | 2026-11-26 | `99da84f` (main) | `M8_M14_host_tests_main.txt` |
-| M11 | FR-41, FR-42 | Pass | 2026-11-26 | `633a942` (main) | `M11a_stale_heading.txt`, `M11b_manual_no_heading.txt` |
-| M12 | FR-42 | Pass | 2026-11-26 | `633a942` (main) | `M12_timeout.txt` |
-| P1 (dry run) | FR-27, FR-29 | Pass (host tests) | 2026-11-26 | `7e16df7` (feature/goto-on-pico) | `P1_goto_host_tests.txt` |
-| V3 | FR-33 | Pass | 2026-11-24 | `02ef2fa` (loopback build) | `V3_uart_loopback/` |
-| V4 | FR-36 | Pass | 2026-11-06 | `6b2bcbb` (ESP32-LogiCam-Test) | `V4_camera_health/` |
-| V5 | FR-32 | Not run | | | S3 serial log to add |
-| C2 | FR-06, FR-08 | Partial (rover) | 2026-10-30 | `1e57d7c` (dashboard branch) | `C2_link_loss.txt` |
-| C3 | FR-07 | Partial (fake rover) | 2026-11-27 | `031c901` (main) | `C3_dashboard_log.txt` |
-| C4 | FR-12 | Pass | 2026-11-27 | `031c901` (main) | `C4_binary_host_tests.txt` |
-| C5 | FR-12 | Pass (fake rover) | 2026-11-27 | `031c901` (main) | `C5_binary_capture_off.txt`, `C5_binary_capture_on.txt` |
-| C6 | FR-10 | Pass (fake rover) | 2026-11-27 | `031c901` (main) | `C6_dashboard_log.txt` |
-| C7 | FR-13 | Pass (rover) | 2026-10-30 | `1e57d7c` (dashboard branch) | `C7_uart_packets.txt` |
-| C8 | FR-15 | Pass | 2026-11-27 | `031c901` (main) | `C8_dashboard_log.txt` |
-| C9 | FR-11 | Pass (fake rover) | 2026-11-27 | `031c901` (main) | `C9_stale_data.png`, `C9_dashboard_log.txt` |
+M6 (parking) and E3 (ToF fault) were removed from the test cases.
+
+| ID | Req | Result | Date | Evidence |
+|---|---|---|---|---|
+| M1 | FR-38 | Filmed | 2026-11-30 | [Video 1: wheel check](https://drive.google.com/file/d/1LS_R1VbOcmomUdHAE6-9qyIQ-7wqmdO6/view) |
+| M2 | FR-38 | Filmed | 2026-11-30 | [Video 1: wheel check](https://drive.google.com/file/d/1LS_R1VbOcmomUdHAE6-9qyIQ-7wqmdO6/view) |
+| M3 | FR-38 | Filmed | 2026-11-30 | [Video 1: wheel check](https://drive.google.com/file/d/1LS_R1VbOcmomUdHAE6-9qyIQ-7wqmdO6/view) |
+| M4 | FR-38 | Filmed | 2026-11-30 | [Video 1: wheel check](https://drive.google.com/file/d/1LS_R1VbOcmomUdHAE6-9qyIQ-7wqmdO6/view) |
+| M5 | FR-39 | Filmed | 2026-11-30 | [Video 2B: movement keys](https://drive.google.com/file/d/171e0dtwiL6GYm4bC5JruBNEmy82zabvL/view) |
+| M7 | FR-39 | Filmed | 2026-11-30 | [Video 1: wheel check](https://drive.google.com/file/d/1LS_R1VbOcmomUdHAE6-9qyIQ-7wqmdO6/view) |
+| M8 | FR-40 | Pass | 2026-11-26 | `M8_M14_host_tests_main.txt` (`99da84f`, main) |
+| M9 | FR-41 | Filmed | 2026-11-30 | [Video 2A: drive straight 2 m](https://drive.google.com/file/d/13yHd2Iq_i3X2ka34BzyciQMblod_GUCg/view) |
+| M10 | FR-41 | Filmed | 2026-11-30 | [Video 2C: turn to heading](https://drive.google.com/file/d/1L2VuHtlxEnuB0XNsGKtoypSxIzDq8HG-/view) |
+| M11 | FR-41, FR-42 | Pass | 2026-11-26 | `M11a_stale_heading.txt`, `M11b_manual_no_heading.txt` (`633a942`, main) |
+| M12 | FR-42 | Pass | 2026-11-26 | `M12_timeout.txt` (`633a942`, main) |
+| M13 | FR-07, FR-42 | Filmed | 2026-11-30 | [Video 4: E-STOP](https://drive.google.com/file/d/1q29odqF_dsdIaRi8wZ3BJRDAzmYtOSV8/view) |
+| M14 | FR-42 | Pass | 2026-11-26 | `M8_M14_host_tests_main.txt` (`99da84f`, main) |
+| M15 | FR-18 | Filmed | 2026-11-30 | [Video 3: obstacle stop](https://drive.google.com/file/d/1FKbOfvXEwHXlhDZypFLu2tZo88fxdAyJ/view) |
+| M16 | FR-37 | Filmed | 2026-11-30 | [Video 2D: heading accuracy](https://drive.google.com/file/d/1yW8jnCJEOov-eKTYK1_nQznc7TAYYvAv/view) |
+| C1 | FR-04 | Demo clip |  |  |
+| C2 | FR-06, FR-08 | Partial (rover), filmed | 2026-10-30, 2026-11-30 | `C2_link_loss.txt` (`1e57d7c`, dashboard branch); [Video 5: link loss](https://drive.google.com/file/d/1bvWmpTnpXY8e-cpzSDjAPE_HxXfe6iio/view) |
+| C3 | FR-07 | Partial (fake rover), filmed | 2026-11-27, 2026-11-30 | `C3_dashboard_log.txt` (`031c901`, main); [Video 4: E-STOP](https://drive.google.com/file/d/1q29odqF_dsdIaRi8wZ3BJRDAzmYtOSV8/view) |
+| C4 | FR-12 | Pass | 2026-11-27 | `C4_binary_host_tests.txt` (`031c901`, main) |
+| C5 | FR-12 | Pass (fake rover) | 2026-11-27 | `C5_binary_capture_off.txt`, `C5_binary_capture_on.txt` (`031c901`, main) |
+| C6 | FR-10 | Pass (fake rover) | 2026-11-27 | `C6_dashboard_log.txt` (`031c901`, main) |
+| C7 | FR-13 | Pass (rover) | 2026-10-30 | `C7_uart_packets.txt` (`1e57d7c`, dashboard branch) |
+| C8 | FR-15 | Pass | 2026-11-27 | `C8_dashboard_log.txt` (`031c901`, main) |
+| C9 | FR-11 | Pass (fake rover) | 2026-11-27 | `C9_stale_data.png`, `C9_dashboard_log.txt` (`031c901`, main) |
+| E1 | FR-03, FR-05, FR-19, FR-21 | Demo clip |  |  |
+| E2 | FR-18 | Filmed | 2026-11-30 | [Video 3: obstacle stop](https://drive.google.com/file/d/1FKbOfvXEwHXlhDZypFLu2tZo88fxdAyJ/view) |
+| P1 | FR-27, FR-29 | Pass (host tests), demo clip | 2026-11-26 | `P1_goto_host_tests.txt` (`7e16df7`, feature/goto-on-pico) |
+| V1 | FR-36 | Filmed | 2026-11-30 | [Video 7: camera unplug](https://drive.google.com/file/d/12KwvA2n_4SZcoZgE76Vd-sgIGEEd4kwP/view) |
+| V2 | FR-34 | Demo clip |  |  |
+| V3 | FR-33 | Pass | 2026-11-24 | `V3_uart_loopback/` (`02ef2fa`, loopback build) |
+| V4 | FR-36 | Pass | 2026-11-06 | `V4_camera_health/` (`6b2bcbb`, ESP32-LogiCam-Test) |
+| V5 | FR-32 | Not run |  | S3 serial log to add |
 
 ---
 
@@ -60,7 +80,7 @@ Front range, timeout and manual E-STOP tests passed
 - **M11(b), `M11b_manual_no_heading.txt`:** with `h off`, `m 15 0 0` was accepted and the state stayed MANUAL (wheels driving) until `s`.
 - **M12, `M12_timeout.txt`:** after `m 20 0 0` and `nr` (no more refreshes), the move ended `STOPPED` about 0.3 s later and the state went to IDLE with `faults=0x02` (command timeout).
 
-The host test output above also has `FR-42 command timeout -> IDLE` and `stale heading -> IDLE`. M11(b) with the dashboard (hold W with the Sensor Pico heading missing) is also in video 2.
+The host test output above also has `FR-42 command timeout -> IDLE` and `stale heading -> IDLE`.
 
 ## P1: go-to route planning, dry run (FR-27, FR-29)
 
@@ -236,7 +256,7 @@ robot/command  7 bytes  4d41505f474554   (MAP_GET, still text)
 
 **How to run:** fake rover and dashboard. Hold W until the front obstacle stops the rover, then hold S to back away.
 
-**Expected:** one `Front obstacle: W disabled` message at 150 mm while other keys still drive; one `Front clear: W enabled` message once past 200 mm, with no on/off messages in between.
+**Expected:** one `Front obstacle: W disabled` message at the stop line while other keys still drive; one `Front clear: W enabled` message once 50 mm past it, with no on/off messages in between. On the rover the stop line is 400 mm (FR-18), so W is enabled again past 450 mm. The fake rover used for the run below stops at 150 mm and enables W past 200 mm.
 
 **Result (27 Nov, fake rover):**
 ```
