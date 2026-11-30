@@ -246,7 +246,7 @@ Two things deliberately do not follow the rules or the formatter:
 1. **Plain `unsigned` bit-fields in `mc_t` and `mc_out_t`** (`include/motor_control.h`). BARR-C asks for fixed-width types, but a bit-field cannot portably be declared as `uint8_t` or `uint32_t`. These fields pack the private Motion Control state, which only one task writes. They are never sent over a wire or stored: the command word, heading word, direction byte, result byte and fault mask are built with explicit unsigned shifts and masks (BARR-C 5.3.b), so their layout does not depend on the compiler. The order of the bit-fields inside `mc_t` is compiler-defined, and no code depends on it.
 2. **Four files are not formatted with clang-format:** `include/motor_config.h`, `include/motor_types.h`, `include/motor_control.h` and `motor_bench/FreeRTOSConfig.h`. Their aligned defines and multi-line macros stay within 80 columns, but clang-format rewrites them into backslash-continued lines that are harder to read. Do not run format-on-save or clang-format on these four files; edit them by hand and keep lines within 80 columns. Every other motor file is clang-formatted.
 
-Explanation for unknown user "jes" - James Stanley, Claude made up an email for the patch and it ended up being a real user:
+## Explanation for unknown user "jes" - James Stanley, Claude made up an email for the patch and it ended up being a real user:
 
 "That was my mistake, I'm sorry. James Stanley isn't involved in your project at all.
 
