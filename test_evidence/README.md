@@ -1,6 +1,6 @@
 # Rover II: tests without a video
 
-These tests are checked with code and output, not a video, as the prof said on 26 Nov: "if your test case is just a function... you don't need a video at all. Show me the code for the test case, this is the evidence." The IDs match **Rover II test cases and results**. The videos are listed in `Rover_II_Test_Videos.md`.
+These tests are checked with code and output, not a video, as the prof said on 26 Nov: "if your test case is just a function... you don't need a video at all. Show me the code for the test case, this is the evidence." The IDs match **Rover II test cases and results**. The tests with a video, and the link to each video, are in `VIDEOS.md`.
 
 Each test shows the code that does the test, how to run it, and the output. The output files are in this folder.
 
