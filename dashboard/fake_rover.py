@@ -6,7 +6,8 @@ tested without the real robot. Matches the firmware on main (30 Oct 2026):
   Telemetry  robot/telemetry, 10 Hz, slim JSON (imu heading/pitch/status,
              ultrasonic front/back, obstacle block in Vivi's B1->B2 format:
              distances 1..1000 mm, 1023 = no target, 0 = unavailable,
-             blocked <=400 mm, urgent <=150 mm, stop_required = front urgent)
+             blocked <=400 mm, urgent front <=400 mm (FR-18) and sides <=150 mm,
+             stop_required = front urgent)
   Status     robot/status: READY, RUNNING (on change), STOPPED,
              SAFETY_LOCKED / SAFETY_READY / SAFETY_RESET_REFUSED,
              SAFE STOP: ... / REFUSED: SAFE STOP (...),
@@ -20,7 +21,7 @@ tested without the real robot. Matches the firmware on main (30 Oct 2026):
 
 Type in this window (then Enter) to change the fake world:
   o  obstacle 100 mm in front (urgent -> W stops and is refused)
-  n  obstacle 300 mm in front (blocked only)
+  n  obstacle 420 mm in front (just outside the 400 mm stop line)
   c  clear the front
   f  toggle a ToF fault on the left sensor
   p  pause telemetry for 3 s (tests the dashboard's grey-out and "Robot: Lost")
@@ -82,7 +83,9 @@ TOPIC_HEARTBEAT = "robot/heartbeat"
 TELEMETRY_INTERVAL_S = 0.1   # SENSOR_TELEMETRY_INTERVAL_MS 100u
 CMD_TIMEOUT_S = 0.8          # Motion Control command timeout (TIMEOUT_MS)
 LINK_TIMEOUT_S = 1.5         # LINK_TIMEOUT_MS (FR-08)
-BLOCKED_MM, URGENT_MM = 400, 150
+# Front urgent = FRONT_STOP_DISTANCE_MM (firmware/common/obstacle_threshold.h);
+# sides use OBSTACLE_SIDE_URGENT_MM (firmware/sensor_pico/include/sensor_config.h).
+BLOCKED_MM, URGENT_MM, SIDE_URGENT_MM = 400, 400, 150
 NO_TARGET, UNAVAILABLE = 1023, 0
 
 MOVES = {"FORWARD", "BACKWARD", "LEFT", "RIGHT", "ROTATE_LEFT", "ROTATE_RIGHT",
@@ -134,7 +137,8 @@ def obstacle_block():
         readings["left"] = UNAVAILABLE
         fault |= 0x01
     # Same thresholds as the Sensor Pico, with 50 mm hysteresis:
-    # blocked sets <=400 clears >=450, urgent sets <=150 clears >=200.
+    # blocked sets <=400 clears >=450; urgent sets <=400 clears >=450 in front,
+    # <=150 clears >=200 at the sides.
     blocked, urgent = s["blocked"], s["urgent"]
     for bit, name in ((0x01, "left"), (0x02, "front"), (0x04, "right")):
         d = readings[name]
@@ -146,9 +150,10 @@ def obstacle_block():
             blocked |= bit
         elif d >= BLOCKED_MM + 50:
             blocked &= ~bit
-        if d <= URGENT_MM:
+        urgent_mm = URGENT_MM if name == "front" else SIDE_URGENT_MM
+        if d <= urgent_mm:
             urgent |= bit
-        elif d >= URGENT_MM + 50:
+        elif d >= urgent_mm + 50:
             urgent &= ~bit
     s["blocked"], s["urgent"] = blocked, urgent
     return {
@@ -245,8 +250,8 @@ def keyboard():
                 s["front_mm"] = 100
                 log("world: obstacle 100 mm in front")
             elif key == "n":
-                s["front_mm"] = 300
-                log("world: obstacle 300 mm in front")
+                s["front_mm"] = 420
+                log("world: obstacle 420 mm in front")
             elif key == "c":
                 s["front_mm"] = 800
                 log("world: front clear")
@@ -257,7 +262,7 @@ def keyboard():
                 s["pause_until"] = time.time() + 3.0
                 log("telemetry paused for 3 s")
             else:
-                log("keys: o=obstacle 100mm  n=obstacle 300mm  c=clear  f=left ToF fault  p=pause telemetry")
+                log("keys: o=obstacle 100mm  n=obstacle 420mm  c=clear  f=left ToF fault  p=pause telemetry")
 
 
 try:

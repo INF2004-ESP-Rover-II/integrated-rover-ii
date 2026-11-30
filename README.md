@@ -216,8 +216,10 @@ valid ranges below 700 mm are blocked; 700 mm or farther are open. The dashboard
 can configure this separately when starting DFS. Zero/faulted returns remain
 unknown. This classification applies to settled node scans, not motor stopping.
 
-The shared front stopping threshold is 400 mm: valid readings below 400 mm
-stop forward movement. Flash both RoboPico and Sensor Pico builds to keep their
+The shared front stopping threshold is 400 mm (FR-18): valid readings below
+400 mm flag an urgent front obstacle and stop forward movement, and the flag
+clears at 450 mm (`FRONT_STOP_DISTANCE_MM` in `firmware/common/obstacle_threshold.h`
+plus the 50 mm `OBSTACLE_HYSTERESIS_MM`). Flash both RoboPico and Sensor Pico builds to keep their
 obstacle handling consistent. Side urgency remains 150 mm; map exit thresholds
 are separate. The dashboard uses the threshold reported by the rover, with a
 400 mm fallback.
