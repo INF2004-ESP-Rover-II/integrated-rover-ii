@@ -245,3 +245,15 @@ Two things deliberately do not follow the rules or the formatter:
 
 1. **Plain `unsigned` bit-fields in `mc_t` and `mc_out_t`** (`include/motor_control.h`). BARR-C asks for fixed-width types, but a bit-field cannot portably be declared as `uint8_t` or `uint32_t`. These fields pack the private Motion Control state, which only one task writes. They are never sent over a wire or stored: the command word, heading word, direction byte, result byte and fault mask are built with explicit unsigned shifts and masks (BARR-C 5.3.b), so their layout does not depend on the compiler. The order of the bit-fields inside `mc_t` is compiler-defined, and no code depends on it.
 2. **Four files are not formatted with clang-format:** `include/motor_config.h`, `include/motor_types.h`, `include/motor_control.h` and `motor_bench/FreeRTOSConfig.h`. Their aligned defines and multi-line macros stay within 80 columns, but clang-format rewrites them into backslash-continued lines that are harder to read. Do not run format-on-save or clang-format on these four files; edit them by hand and keep lines within 80 columns. Every other motor file is clang-formatted.
+
+Explanation for unknown user "jes" - James Stanley, Claude made up an email for the patch and it ended up being a real user:
+
+"That was my mistake, I'm sorry. James Stanley isn't involved in your project at all.
+
+How it happened: on Thursday I packaged those 4 changes as patch files for you to apply with git am. git am keeps the author written inside the patch. I filled that in with a made-up placeholder, Jes <jes@users.noreply.github.com>, instead of your real details. GitHub assigns commits to accounts by email address, and that address belongs to a real GitHub user called jes, who is evidently James Stanley. So GitHub credits him as author, with Claude as co-author and you as the committer, because you applied and pushed them.
+
+What it affects: only those 4 commits (3513f59, e301e7f, 0263fdd, 8dd5926). Every other commit of yours, including Friday's c01cea0 and today's fb0017c, is correctly under Jes000 <jesleery@gmail.com>. It's purely a display label: he gets no access to the repo, and the code is unaffected.
+
+Fixing it: the only real fix is rewriting those commits and force-pushing main. Your teammates have already pulled them, so that would mess up their repos the night before the demo. I'd leave it, and if contribution history matters for grading, add one line to your report saying those 4 commits were yours and mislabelled by a patch tool. If you'd rather rewrite them after the demo, I can give you the steps. From now on I won't put any author into patches I make, so git am will use your own details.
+
+The timing: it lines up. Your Mac's history stores times in UTC. Those commits were made Thursday 17:36–20:01 UTC, which is Friday 1:36–4:01 am Singapore time, during this chat. On Monday evening that's about 3.6 days ago, so GitHub rounds it to "4 days ago"."
