@@ -2,6 +2,14 @@
 
 Firmware, vision code and dashboard for the INF2004 Rover II project (group P1-SE10). The rover explores a grid of ArUco markers on its own and can drive to a chosen marker. See the [organisation page](https://github.com/INF2004-ESP-Rover-II) for the overview, requirements and owners.
 
+## Videos
+
+Demo videos (unlisted on YouTube):
+- [Rover II: Full Exploration](https://www.youtube.com/watch?v=IGObCUIDfkk): a full DFS run over the marker map.
+- [Rover II: OSPF Node 11 to Node 15](https://www.youtube.com/watch?v=0WtjwFHTiYs): the go-to, driving the shortest path from node 11 to node 15.
+
+The captioned test case videos, matched to their test IDs, are listed in [`test_evidence/README.md`](test_evidence/README.md).
+
 ## Repository layout
 
 | Path | What it is |
