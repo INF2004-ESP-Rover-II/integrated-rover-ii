@@ -2,32 +2,32 @@
 
 Evidence for every test in **Rover II test cases and results** (the IDs match). Each test has either a video or code and output, as the prof said on 26 Nov: a video only when it is needed to show how the test was done, and "if your test case is just a function... you don't need a video at all. Show me the code for the test case, this is the evidence."
 
-- **Videos:** each has captions saying what is happening and which test it shows. They are on Google Drive, one link per video, and anyone with the link can view. All of them are in the [Rover II test videos](https://drive.google.com/drive/folders/1N8neddRv_kk7OudSDXdREQXsAOj5M9pB) folder.
+- **Videos:** each has captions saying what is happening and which test it shows. They are unlisted on YouTube, one link per video. A backup copy of each is in the [Rover II test videos](https://drive.google.com/drive/folders/1N8neddRv_kk7OudSDXdREQXsAOj5M9pB) Google Drive folder.
 - **Code and output:** the sections below show the code that does each test, how to run it, and the output. The output files are in this folder.
-- **Demo clip:** E1, V2, C1 and P1 (the full DFS run, a marker arrival, Stop and a go-to) are shown in the demo clip.
+- **Demo clip:** E1, V2, C1 and P1 (the full DFS run, a marker arrival, Stop and a go-to) are shown in the demo clip: [Rover II: Full Exploration](https://www.youtube.com/watch?v=IGObCUIDfkk).
 
 M6 (parking) and E3 (ToF fault) were removed from the test cases.
 
 | ID | Req | Result | Date | Evidence |
 |---|---|---|---|---|
-| M1 | FR-38 | Filmed | 2026-11-30 | [Video 1: wheel check](https://drive.google.com/file/d/1LS_R1VbOcmomUdHAE6-9qyIQ-7wqmdO6/view) |
-| M2 | FR-38 | Filmed | 2026-11-30 | [Video 1: wheel check](https://drive.google.com/file/d/1LS_R1VbOcmomUdHAE6-9qyIQ-7wqmdO6/view) |
-| M3 | FR-38 | Filmed | 2026-11-30 | [Video 1: wheel check](https://drive.google.com/file/d/1LS_R1VbOcmomUdHAE6-9qyIQ-7wqmdO6/view) |
-| M4 | FR-38 | Filmed | 2026-11-30 | [Video 1: wheel check](https://drive.google.com/file/d/1LS_R1VbOcmomUdHAE6-9qyIQ-7wqmdO6/view) |
-| M5 | FR-39 | Filmed | 2026-11-30 | [Video 2B: movement keys](https://drive.google.com/file/d/171e0dtwiL6GYm4bC5JruBNEmy82zabvL/view) |
-| M7 | FR-39 | Filmed | 2026-11-30 | [Video 1: wheel check](https://drive.google.com/file/d/1LS_R1VbOcmomUdHAE6-9qyIQ-7wqmdO6/view) |
+| M1 | FR-38 | Filmed | 2026-11-30 | [Video 1: wheel check](https://www.youtube.com/watch?v=iE1i2iw1CEA) |
+| M2 | FR-38 | Filmed | 2026-11-30 | [Video 1: wheel check](https://www.youtube.com/watch?v=iE1i2iw1CEA) |
+| M3 | FR-38 | Filmed | 2026-11-30 | [Video 1: wheel check](https://www.youtube.com/watch?v=iE1i2iw1CEA) |
+| M4 | FR-38 | Filmed | 2026-11-30 | [Video 1: wheel check](https://www.youtube.com/watch?v=iE1i2iw1CEA) |
+| M5 | FR-39 | Filmed | 2026-11-30 | [Video 2B: movement keys](https://www.youtube.com/watch?v=BMxcF1xk7Aw) |
+| M7 | FR-39 | Filmed | 2026-11-30 | [Video 1: wheel check](https://www.youtube.com/watch?v=iE1i2iw1CEA) |
 | M8 | FR-40 | Pass | 2026-11-26 | `M8_M14_host_tests_main.txt` (`99da84f`, main) |
-| M9 | FR-41 | Filmed | 2026-11-30 | [Video 2A: drive straight 2 m](https://drive.google.com/file/d/13yHd2Iq_i3X2ka34BzyciQMblod_GUCg/view) |
-| M10 | FR-41 | Filmed | 2026-11-30 | [Video 2C: turn to heading](https://drive.google.com/file/d/1L2VuHtlxEnuB0XNsGKtoypSxIzDq8HG-/view) |
+| M9 | FR-41 | Filmed | 2026-11-30 | [Video 2A: drive straight 2 m](https://www.youtube.com/watch?v=Be-32PonEgw) |
+| M10 | FR-41 | Filmed | 2026-11-30 | [Video 2C: turn to heading](https://www.youtube.com/watch?v=ygUfIZVwvws) |
 | M11 | FR-41, FR-42 | Pass | 2026-11-26 | `M11a_stale_heading.txt`, `M11b_manual_no_heading.txt` (`633a942`, main) |
 | M12 | FR-42 | Pass | 2026-11-26 | `M12_timeout.txt` (`633a942`, main) |
-| M13 | FR-07, FR-42 | Filmed | 2026-11-30 | [Video 4: E-STOP](https://drive.google.com/file/d/1q29odqF_dsdIaRi8wZ3BJRDAzmYtOSV8/view) |
+| M13 | FR-07, FR-42 | Filmed | 2026-11-30 | [Video 4: E-STOP](https://www.youtube.com/watch?v=ZrQYC4ySKfs) |
 | M14 | FR-42 | Pass | 2026-11-26 | `M8_M14_host_tests_main.txt` (`99da84f`, main) |
-| M15 | FR-18 | Filmed | 2026-11-30 | [Video 3: obstacle stop](https://drive.google.com/file/d/1FKbOfvXEwHXlhDZypFLu2tZo88fxdAyJ/view) |
-| M16 | FR-37 | Filmed | 2026-11-30 | [Video 2D: heading accuracy](https://drive.google.com/file/d/1yW8jnCJEOov-eKTYK1_nQznc7TAYYvAv/view) |
+| M15 | FR-18 | Filmed | 2026-11-30 | [Video 3: obstacle stop](https://www.youtube.com/watch?v=oUSsPsNQW8g) |
+| M16 | FR-37 | Filmed | 2026-11-30 | [Video 2D: heading accuracy](https://www.youtube.com/watch?v=4SLFewHNyzw) |
 | C1 | FR-04 | Demo clip |  |  |
-| C2 | FR-06, FR-08 | Partial (rover), filmed | 2026-10-30, 2026-11-30 | `C2_link_loss.txt` (`1e57d7c`, dashboard branch); [Video 5: link loss](https://drive.google.com/file/d/1bvWmpTnpXY8e-cpzSDjAPE_HxXfe6iio/view) |
-| C3 | FR-07 | Partial (fake rover), filmed | 2026-11-27, 2026-11-30 | `C3_dashboard_log.txt` (`031c901`, main); [Video 4: E-STOP](https://drive.google.com/file/d/1q29odqF_dsdIaRi8wZ3BJRDAzmYtOSV8/view) |
+| C2 | FR-06, FR-08 | Partial (rover), filmed | 2026-10-30, 2026-11-30 | `C2_link_loss.txt` (`1e57d7c`, dashboard branch); [Video 5: link loss](https://www.youtube.com/watch?v=DwYoua2FByo) |
+| C3 | FR-07 | Partial (fake rover), filmed | 2026-11-27, 2026-11-30 | `C3_dashboard_log.txt` (`031c901`, main); [Video 4: E-STOP](https://www.youtube.com/watch?v=ZrQYC4ySKfs) |
 | C4 | FR-12 | Pass | 2026-11-27 | `C4_binary_host_tests.txt` (`031c901`, main) |
 | C5 | FR-12 | Pass (fake rover) | 2026-11-27 | `C5_binary_capture_off.txt`, `C5_binary_capture_on.txt` (`031c901`, main) |
 | C6 | FR-10 | Pass (fake rover) | 2026-11-27 | `C6_dashboard_log.txt` (`031c901`, main) |
@@ -35,9 +35,9 @@ M6 (parking) and E3 (ToF fault) were removed from the test cases.
 | C8 | FR-15 | Pass | 2026-11-27 | `C8_dashboard_log.txt` (`031c901`, main) |
 | C9 | FR-11 | Pass (fake rover) | 2026-11-27 | `C9_stale_data.png`, `C9_dashboard_log.txt` (`031c901`, main) |
 | E1 | FR-03, FR-05, FR-19, FR-21 | Demo clip |  |  |
-| E2 | FR-18 | Filmed | 2026-11-30 | [Video 3: obstacle stop](https://drive.google.com/file/d/1FKbOfvXEwHXlhDZypFLu2tZo88fxdAyJ/view) |
+| E2 | FR-18 | Filmed | 2026-11-30 | [Video 3: obstacle stop](https://www.youtube.com/watch?v=oUSsPsNQW8g) |
 | P1 | FR-27, FR-29 | Pass (host tests), demo clip | 2026-11-26 | `P1_goto_host_tests.txt` (`7e16df7`, feature/goto-on-pico) |
-| V1 | FR-36 | Filmed | 2026-11-30 | [Video 7: camera unplug](https://drive.google.com/file/d/12KwvA2n_4SZcoZgE76Vd-sgIGEEd4kwP/view) |
+| V1 | FR-36 | Filmed | 2026-11-30 | [Video 7: camera unplug](https://www.youtube.com/watch?v=iHV3ueAIoj4) |
 | V2 | FR-34 | Demo clip |  |  |
 | V3 | FR-33 | Pass | 2026-11-24 | `V3_uart_loopback/` (`02ef2fa`, loopback build) |
 | V4 | FR-36 | Pass | 2026-11-06 | `V4_camera_health/` (`6b2bcbb`, ESP32-LogiCam-Test) |
