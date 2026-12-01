@@ -4,7 +4,7 @@ Evidence for every test in **Rover II test cases and results** (the IDs match). 
 
 - **Videos:** each has captions saying what is happening and which test it shows. They are unlisted on YouTube, one link per video. A backup copy of each is in the [Rover II test videos](https://drive.google.com/drive/folders/1N8neddRv_kk7OudSDXdREQXsAOj5M9pB) Google Drive folder.
 - **Code and output:** the sections below show the code that does each test, how to run it, and the output. The output files are in this folder.
-- **Demo clip:** E1, V2, C1 and P1 (the full DFS run, a marker arrival, Stop and a go-to) are shown in the demo clip: [Rover II: Full Exploration](https://www.youtube.com/watch?v=IGObCUIDfkk).
+- **Demo clip:** E1, V2, C1 and P1 (the full DFS run, a marker arrival, Stop and a go-to) are shown in the demo clip: [Rover II: Full Exploration](https://www.youtube.com/watch?v=IGObCUIDfkk) and [Rover II: OSPF Node 11 to Node 15](https://www.youtube.com/watch?v=0WtjwFHTiYs) (the go-to).
 
 M6 (parking) and E3 (ToF fault) were removed from the test cases.
 
@@ -36,7 +36,7 @@ M6 (parking) and E3 (ToF fault) were removed from the test cases.
 | C9 | FR-11 | Pass (fake rover) | 2026-11-27 | `C9_stale_data.png`, `C9_dashboard_log.txt` (`031c901`, main) |
 | E1 | FR-03, FR-05, FR-19, FR-21 | Demo clip |  |  |
 | E2 | FR-18 | Filmed | 2026-11-30 | [Video 3: obstacle stop](https://www.youtube.com/watch?v=oUSsPsNQW8g) |
-| P1 | FR-27, FR-29 | Pass (host tests), demo clip | 2026-11-26 | `P1_goto_host_tests.txt` (`7e16df7`, feature/goto-on-pico) |
+| P1 | FR-27, FR-29 | Pass (host tests), demo clip | 2026-11-26 | `P1_goto_host_tests.txt` (`7e16df7`, feature/goto-on-pico); [Rover II: OSPF Node 11 to Node 15](https://www.youtube.com/watch?v=0WtjwFHTiYs) |
 | V1 | FR-36 | Filmed | 2026-11-30 | [Video 7: camera unplug](https://www.youtube.com/watch?v=iHV3ueAIoj4) |
 | V2 | FR-34 | Demo clip |  |  |
 | V3 | FR-33 | Pass | 2026-11-24 | `V3_uart_loopback/` (`02ef2fa`, loopback build) |
