@@ -2,14 +2,6 @@
 
 Firmware, vision code and dashboard for the INF2004 Rover II project (group P1-SE10). The rover explores a grid of ArUco markers on its own and can drive to a chosen marker. See the [organisation page](https://github.com/INF2004-ESP-Rover-II) for the overview, requirements and owners.
 
-## Videos
-
-Demo videos (unlisted on YouTube):
-- [Rover II: Full Exploration](https://www.youtube.com/watch?v=IGObCUIDfkk): a full DFS run over the marker map.
-- [Rover II: OSPF Node 11 to Node 15](https://www.youtube.com/watch?v=0WtjwFHTiYs): the go-to, driving the shortest path from node 11 to node 15.
-
-The captioned test case videos, matched to their test IDs, are listed in [`test_evidence/README.md`](test_evidence/README.md).
-
 ## Repository layout
 
 | Path | What it is |
@@ -160,7 +152,7 @@ The map (`rover_map.h`) holds up to 64 nodes. Each node has a marker ID, a grid 
 
 ### Vision localisation (Subsystem 5)
 
-The ESP32-S3 reads 640x480 MJPEG frames from the USB webcam and finds DICT_6X6 ArUco markers (`aruco_detect.c`, portable C with no allocation). For each marker (`aruco_pose.c`) it:
+The ESP32-S3 reads 640x480 MJPEG frames from the USB webcam. The webcam callback overwrites a single latest-frame buffer, and the vision task always processes the newest frame. Frames that arrive during processing are dropped, never queued (`app_main.c`, `camera_frame_cb` and the vision loop). It finds DICT_6X6 ArUco markers (`aruco_detect.c`, portable C with no allocation). For each marker (`aruco_pose.c`) it:
 
 1. Undistorts the four corners with the camera calibration in `camera_calib.h` (focal length about 839 px, with lens distortion terms).
 2. Finds the marker centre where the two diagonals cross.
@@ -168,7 +160,9 @@ The ESP32-S3 reads 640x480 MJPEG frames from the USB webcam and finds DICT_6X6 A
 4. Gives the range as depth times the square root of (1 + cx² + cy²), and the bearing as the arctangent of the centre's x coordinate (positive to the right).
 5. Rejects a detection with a shape error above 0.25 (opposite edges differ too much), a side under 20 px, or a range over 1500 mm.
 
-The depth method is a shortcut. The code notes it can be up to about 5% off for a close, turned marker near the frame edge, and typically about 1%. Each result goes to the Robo Pico as one binary UART frame (sync byte 0xA5, sequence, status, image age, up to 4 markers, CRC-8) at 115200 baud, about 5 Hz. The Robo Pico accepts a target only after three distinct confirmation frames, with image age limits of 750 ms for driving and 1500 ms for choosing a target, and arrival is confirmed at about 600 mm. The laptop-side `vision/marker_pose.py` uses the same camera frame convention (bearing 0 ahead, positive to the right), and `vision/camera_calib.json` holds the laptop-side calibration.
+Range error is typically about 1%, within FR-31's 2%. The worst case is about 5% (4.9% in the pose test), for a close, turned marker near the frame edge. The rover avoids that case because it only drives towards markers within ±10° of centre. This is a known limitation: a full planar pose would be needed to meet 2% everywhere.
+
+Each result goes to the Robo Pico as one binary UART frame (sync byte 0xA5, sequence, status, image age, up to 4 markers, CRC-8) at 115200 baud, about 5 Hz. The Robo Pico accepts a target only after three distinct confirmation frames, with image age limits of 750 ms for driving and 1500 ms for choosing a target, and arrival is confirmed at about 600 mm. The laptop-side `vision/marker_pose.py` uses the same camera frame convention (bearing 0 ahead, positive to the right), and `vision/camera_calib.json` holds the laptop-side calibration.
 
 ## Finding the next DFS target
 
