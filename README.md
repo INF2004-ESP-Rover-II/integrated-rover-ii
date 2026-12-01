@@ -158,6 +158,8 @@ The Sensor Pico reads three VL53L1X ToF sensors (left, front, right) on one I2C 
 
 The map (`rover_map.h`) holds up to 64 nodes. Each node has a marker ID, a grid position (x, y), a visited flag and four exit states (N, E, S, W), each unknown, open, traversed or blocked. Camera estimates are display only and are never used for DFS connectivity or arrival. The route planner (`route_planner.h`) costs a route as 1000 per hop plus 1 per 90 degree turn, breaks ties by the lowest marker IDs, and only uses traversed links.
 
+The route planner on the Robo Pico (`firmware/robo_pico/src/route_planner.c`) finds the shortest route with Bellman-Ford style relaxation: it repeatedly relaxes every traversed link until the costs stop improving, then walks forward from the start node picking the cheapest next hop. This is the planner the go-to (`NAVIGATE_TO`) uses on the rover. The `rover_mapping/` folder is the earlier laptop-side reference version of the planner, which used A*, and it is not used by the rover's go-to.
+
 ### Vision localisation (Subsystem 5)
 
 The ESP32-S3 reads 640x480 MJPEG frames from the USB webcam. The webcam callback overwrites a single latest-frame buffer, and the vision task always processes the newest frame. Frames that arrive during processing are dropped, never queued (`app_main.c`, `camera_frame_cb` and the vision loop). It finds DICT_6X6 ArUco markers (`aruco_detect.c`, portable C with no allocation). For each marker (`aruco_pose.c`) it:
