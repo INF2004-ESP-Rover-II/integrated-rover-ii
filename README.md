@@ -110,6 +110,58 @@ The dashboard sends these; you can also send them with any MQTT client: `ROTATE_
 
 When a hop is driven on dead reckoning, the finish is timed from the rover's measured speed. `CAL_SPEED` drives at leg power toward a wall and measures the speed with the ToF sensor. `SET_SPEED:<mm/s>[:<coast mm>]` sets the speed (and optionally the roll-on distance) by hand, and it is used exactly until the next `CAL_SPEED`. The accepted manual range is 50 to 1000 mm/s with a coast of up to 300 mm. The default is 200 mm/s. See `firmware/robo_pico/include/speed_calibration.h` and `onboard_drive.h`.
 
+## How each subsystem works
+
+### Mission control (Subsystem 1)
+
+Mission control (`firmware/robo_pico/src/mission_control.c`) is a state machine in the Robo Pico main loop with no hardware calls or waits. It has six states and every change is published with a reason.
+
+| State | Meaning | Enters when |
+|---|---|---|
+| IDLE | Boot state, nothing running | Power-up, or Reset Mission |
+| READY | Manual driving allowed | Set to ready (test event) |
+| EXPLORING | DFS or a go-to is running | Start DFS (from IDLE or READY), or `NAVIGATE_TO` (from IDLE, READY or COMPLETE) |
+| PAUSED | Stopped, map and DFS progress kept | Operator stop, link lost, front stop, camera input lost, a drive or approach timeout, or the motor stopping |
+| COMPLETE | Finished | DFS exhausted, node limit reached, or a go-to arrived |
+| FAULT | Latched safety fault | E-STOP. The first fault is kept, and an E-STOP overrides a diagnostic fault |
+
+Reset Mission returns to IDLE but does not clear the motor safety latch; use Reset Safety for that. A stop request is accepted from READY or EXPLORING. Reasons are the `MISSION_REASON_*` values in `mission_control.h`.
+
+### Operator interface and communication (Subsystem 2)
+
+The Robo Pico connects to the laptop's Mosquitto broker over WiFi and MQTT.
+
+| Topic | Direction | Carries |
+|---|---|---|
+| `robot/command` | Dashboard to Robo Pico | Operator commands (JSON, or a 1 to 2 byte binary form) |
+| `robot/heartbeat` | Dashboard to Robo Pico | Link heartbeat every 500 ms; no message for 1.5 s stops the rover |
+| `robot/status` | Robo Pico to dashboard | Mission and DFS state, events, completion and failure reasons |
+| `robot/telemetry` | Robo Pico to dashboard | Sensor data and heading |
+| `robot/camera` | Robo Pico to dashboard | Camera observations (QoS 0, one publish in flight) |
+| `robot/map` | Robo Pico to dashboard | Map snapshot |
+
+Routine reports share `robot/status`, with one pending slot per report type. The dashboard only displays what the Robo Pico reports.
+
+### Exploration and obstacle sensing (Subsystem 3)
+
+The Sensor Pico reads three VL53L1X ToF sensors (left, front, right) on one I2C bus, each with a 50 ms timing budget, and a 10-bit distance field (1023 means no target, maximum 1000 mm). It sends ToF, heading and obstacle flags to the Robo Pico over UART0 at 115200 baud, 20 packets a second, each starting with the sync bytes 0xAA 0x55. Obstacle data older than 300 ms is treated as stale. A sensor that stops responding is recovered automatically, and until then its exit stays unknown. The front urgent threshold is 400 mm (clearing at 450 mm) and the side urgent threshold is 150 mm. DFS classifies an exit as blocked below 700 mm from two consistent fresh samples. Only the front urgent flag requests a proximity stop; a blocked exit is a navigation event.
+
+### Mapping and path planning (Subsystem 4)
+
+The map (`rover_map.h`) holds up to 64 nodes. Each node has a marker ID, a grid position (x, y), a visited flag and four exit states (N, E, S, W), each unknown, open, traversed or blocked. Camera estimates are display only and are never used for DFS connectivity or arrival. The route planner (`route_planner.h`) costs a route as 1000 per hop plus 1 per 90 degree turn, breaks ties by the lowest marker IDs, and only uses traversed links.
+
+### Vision localisation (Subsystem 5)
+
+The ESP32-S3 reads 640x480 MJPEG frames from the USB webcam and finds DICT_6X6 ArUco markers (`aruco_detect.c`, portable C with no allocation). For each marker (`aruco_pose.c`) it:
+
+1. Undistorts the four corners with the camera calibration in `camera_calib.h` (focal length about 839 px, with lens distortion terms).
+2. Finds the marker centre where the two diagonals cross.
+3. Gets the depth from the marker's known size (74 mm) divided by its sideways extent in the image.
+4. Gives the range as depth times the square root of (1 + cx² + cy²), and the bearing as the arctangent of the centre's x coordinate (positive to the right).
+5. Rejects a detection with a shape error above 0.25 (opposite edges differ too much), a side under 20 px, or a range over 1500 mm.
+
+The depth method is a shortcut. The code notes it can be up to about 5% off for a close, turned marker near the frame edge, and typically about 1%. Each result goes to the Robo Pico as one binary UART frame (sync byte 0xA5, sequence, status, image age, up to 4 markers, CRC-8) at 115200 baud, about 5 Hz. The Robo Pico accepts a target only after three distinct confirmation frames, with image age limits of 750 ms for driving and 1500 ms for choosing a target, and arrival is confirmed at about 600 mm. The laptop-side `vision/marker_pose.py` uses the same camera frame convention (bearing 0 ahead, positive to the right), and `vision/camera_calib.json` holds the laptop-side calibration.
+
 ## Finding the next DFS target
 
 Set **Target nodes (0 = all)** on the dashboard before starting DFS. Values
@@ -250,6 +302,30 @@ operation in `main`, before USB startup delays and Wi-Fi connection attempts.
 They remain low while networking starts, including when Wi-Fi connection fails.
 Normal motor/PWM initialisation follows later; startup does not request motion.
 
+## Motion control states and stops
+
+All Motion Control logic runs on the Robo Pico (`firmware/robo_pico/src/motor_control.c`), in a task that runs every 20 ms. The dashboard and the onboard DFS/go-to only send commands; the Sensor Pico supplies the gyro heading at 20 Hz. There are eight states (`motor_types.h`):
+
+| State | What it does | Leaves when |
+|---|---|---|
+| ZERO GYRO | No motion; waits for the first fresh heading | First fresh heading, then IDLE. Our rover and bench builds skip it and start in IDLE (`MC_ALLOW_MANUAL_WITHOUT_HEADING=1`) |
+| IDLE | All PWM 0; checks the command queue | A command arrives, then VALIDATE |
+| VALIDATE | Checks the command type, range and sender | Accepted: MANUAL or AUTO. Rejected: IDLE with result `REJECTED` |
+| MANUAL | Dashboard drive: forward/back, diagonal, strafe, rotate (arc and park on the bench) | STOP, finished park or mission leaving READY: RAMP DOWN. Operator stop or fault: IDLE |
+| AUTO DRIVE | Forward/back at 30% with gyro heading hold | STOP or marker reached: RAMP DOWN |
+| AUTO ROTATE | Rotates on the spot to a heading | Within 3 degrees: brakes at once, IDLE, result `HEADING_REACHED` |
+| RAMP DOWN | Eases PWM to 0 at 5% every 20 ms | PWM 0: IDLE with result `DONE` |
+| SAFE STOP | PWM 0 at once, L298N brake 300 ms, commands ignored | Fault cleared and operator reset: IDLE |
+
+Manual commands are accepted only from the dashboard while the mission is READY. Autonomous commands are accepted only from the onboard DFS or go-to, and only forward/back, rotate and stop. The sender must resend the active command about every 100 ms to keep a move alive.
+
+What stops the rover, from gentlest to hardest:
+
+- **Normal STOP, finished park, marker reached, mission leaving READY (manual):** ramp down (up to 400 ms from full power), then IDLE.
+- **Operator stop:** PWM 0 at once, 300 ms active brake, IDLE.
+- **Faults:** no command for 300 ms, or a heading older than 600 ms during an autonomous move, cut PWM at once with a 300 ms brake and go to IDLE with a fault flag.
+- **E-STOP while moving:** PWM 0 at once and SAFE STOP, latched until the fault is cleared and the operator resets. If the rover is already still, the outputs are forced off and nothing latches.
+
 ## Motion control settings
 
 Motion Control (`mc_t`, `firmware/robo_pico/include/motor_config.h`) uses effort percentages. Manual dashboard speeds are listed under "Run the system". In autonomous mode only forward/back with heading hold and rotate on the spot are used. Autonomous approach and cruise run at 30%. Rotation runs at 75% and slows to 60% within 25 degrees of the target, and a rotation is braked once within ±3° of the requested heading. Parallel park defaults to 60% and ends by itself after 20 s. Other settings: start boost (kick) 90% for 150 ms, deadband 40, ramp 5% per 20 ms, command timeout 300 ms, and a stale-heading limit of 150 ms in the header default and 600 ms in the Robo Pico and bench builds. Reverse during search, correction and reverse recovery runs at 15% (`ONBOARD_DRIVE_BACKUP_PCT`, `ONBOARD_DRIVE_SEARCH_PCT`, `ONBOARD_DRIVE_CORRECTION_PCT`), with the backup capped at one second in total (`ONBOARD_DRIVE_BACKUP_MAX_MS`).
@@ -269,6 +345,22 @@ Motion Control (`mc_t`, `firmware/robo_pico/include/motor_config.h`) uses effort
 | Wheel settings (deadband 40, trims, start boost, ramp 5% per 20 ms) | Same | Same |
 
 Manual speeds are set in `firmware/robo_pico/include/motor_config.h` (`MC_DASH_*`). Autonomous speeds are in the same file (`MC_AUTO_*`, `MC_ROT_*`) and `onboard_drive.h` (`ONBOARD_DRIVE_*_PCT`).
+
+### Per-wheel calibration, start boost and zigzag strafe
+
+The four motors are not identical, so the final step for every move (`motor_control.c`) adjusts each wheel. Wheel order is 0 front-left, 1 front-right, 2 back-left, 3 back-right, and the values are in `motor_config.h`.
+
+| Setting | Value | Why |
+|---|---|---|
+| Deadband (`MC_DEADBAND_PCT`) | 40% on all four wheels | The smallest duty that makes a wheel turn, measured one wheel at a time with the bench wheel test (`t 40`). A requested effort of 1–100% is mapped to 40–100% so the wheel always starts turning |
+| Forward trim (`MC_TRIM_FWD_PCT`) | 90, 100, 90, 100 | The rover curved right going forward, so the two left wheels are scaled to 90% |
+| Reverse trim (`MC_TRIM_REV_PCT`) | 100, 90, 100, 90 | It curved left going backward, so the two right wheels are scaled to 90% |
+| Start boost (`MC_KICK_PCT`, `MC_KICK_MS`) | 90% for 150 ms | A wheel needs more power to start than to keep turning (static friction, mecanum rollers sliding). A wheel starting from 0 or reversing gets the boost, then drops to the requested speed |
+| Heading hold (`MC_HOLD_*`) | PI controller: Kp 0.2, Ki 1/500, correction clamped to 20% | Keeps a straight course on the gyro heading; the integral part removes the steady pull from a weaker wheel |
+
+Trim is a software correction, and deadband, trim, start boost and the zigzag time can be changed on the bench without recompiling (`db`, `trim W FWD REV`, `kick PCT MS`, `zz MS`).
+
+**Zigzag strafe.** A plain four-wheel strafe stalled on the floor, while two-wheel diagonals moved easily. Strafe (and parallel park) therefore alternates the two diagonals every 200 ms (`MC_STRAFE_ZIGZAG_MS`; 150–300 ms worked in floor tests, 100 ms did not). Strafing right at 100% runs front-left and back-right forward in one half, then front-right and back-left backward in the other; each half uses two wheels at full effort and there is no ramp. The forward push of one half cancels the backward push of the other, so the rover moves sideways with a slight forward and back wobble. `zz 0` on the bench turns zigzag off.
 
 ### Known issue: front-left wheel does not spin backward
 
