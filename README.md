@@ -254,6 +254,26 @@ Normal motor/PWM initialisation follows later; startup does not request motion.
 
 Motion Control (`mc_t`, `firmware/robo_pico/include/motor_config.h`) uses effort percentages. Manual dashboard speeds are listed under "Run the system". In autonomous mode only forward/back with heading hold and rotate on the spot are used. Autonomous approach and cruise run at 30%. Rotation runs at 75% and slows to 60% within 25 degrees of the target, and a rotation is braked once within ±3° of the requested heading. Parallel park defaults to 60% and ends by itself after 20 s. Other settings: start boost (kick) 90% for 150 ms, deadband 40, ramp 5% per 20 ms, command timeout 300 ms, and a stale-heading limit of 150 ms in the header default and 600 ms in the Robo Pico and bench builds. Reverse during search, correction and reverse recovery runs at 15% (`ONBOARD_DRIVE_BACKUP_PCT`, `ONBOARD_DRIVE_SEARCH_PCT`, `ONBOARD_DRIVE_CORRECTION_PCT`), with the backup capped at one second in total (`ONBOARD_DRIVE_BACKUP_MAX_MS`).
 
+### Manual versus autonomous settings
+
+| Setting | Manual (dashboard) | Autonomous (onboard DFS / go-to) |
+|---|---|---|
+| Moves allowed | Forward/back, diagonal, strafe, rotate (arc and park on the bench only) | Forward/back with heading hold, rotate to a heading, stop only |
+| Forward/back speed | 30% (`MC_DASH_STRAIGHT_PCT`) | 30% cruise and approach (`MC_AUTO_CRUISE_PCT`, `MC_AUTO_APPROACH_PCT`); search, correction and backup moves 15% |
+| Rotation | 70% fixed, turn-rate command (`MC_DASH_ROTATE_PCT`) | To a target heading: 75% far, 60% within 25 degrees, braked within ±3 degrees |
+| Strafe and diagonals | 100% zigzag strafe, 60% diagonals | Not allowed |
+| Heading hold | Only while no turn is commanded | Always while driving |
+| Heading needed | No, in our builds (`MC_ALLOW_MANUAL_WITHOUT_HEADING=1`) | Yes; a heading older than 600 ms stops the move |
+| Who may send | The dashboard, only while the mission is READY | The onboard DFS or go-to only |
+| Command timeout | 300 ms, resend about every 100 ms | 300 ms, resent by a short motor lease |
+| Wheel settings (deadband 40, trims, start boost, ramp 5% per 20 ms) | Same | Same |
+
+Manual speeds are set in `firmware/robo_pico/include/motor_config.h` (`MC_DASH_*`). Autonomous speeds are in the same file (`MC_AUTO_*`, `MC_ROT_*`) and `onboard_drive.h` (`ONBOARD_DRIVE_*_PCT`).
+
+### Known issue: front-left wheel does not spin backward
+
+On the bench the front-left wheel does not turn backward. In the wheel test (`t 40`) it only buzzes in reverse, and at `t 90` it still does not spin back, while the other three wheels spin both ways. Because of this a plain backward move (`m -30 0 0`) and the back diagonals that use the front-left wheel (back-left, `m -30 -30 0`) leave the front-left wheel still. The motor code is not the cause: running `motor_control.c` on a laptop shows it commands the front-left wheel correctly (for back-left, front-left -90 then -76, back-right -90 then -72), and the other three diagonals drive the correct two wheels. The fault is on the front-left reverse path in the hardware. The buzzing means the motor is being driven but cannot start turning in reverse. The cause is not yet isolated; the candidates are the front-left motor, its connection, or the front L298N channel A.
+
 ## Front obstacle stopping distance
 
 DFS exit classification defaults to 700 mm in both firmware and dashboard:
